@@ -1,0 +1,10 @@
+# Remote state for a shared cell. Copy to backend.tf, fill in, `make init`.
+terraform {
+  backend "s3" {
+    bucket       = "my-tfstate-bucket"
+    key          = "cheaptable/<cell_id>/terraform.tfstate"
+    region       = "us-west-2"
+    encrypt      = true
+    use_lockfile = true
+  }
+}

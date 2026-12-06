@@ -1,0 +1,40 @@
+# cheaptable-control: leader-elected control plane (spec §5). Leader election
+# is through etcd, so extra replicas are standbys; one is enough until M2's
+# election exists. On the controller node (class controller).
+
+[service]
+id           = "cheaptable-control"
+image        = "{{ECR}}/{{ECR_PREFIX}}cheaptable-control:{{CHEAPTABLE_TAG}}"
+replicas     = {{CONTROL_REPLICAS}}
+kill_timeout = "15s"
+
+[resources]
+cpu    = {{CONTROL_CPU}}
+memory = "{{CONTROL_MEMORY}}"
+
+[constraints]
+required_class = "controller"
+
+[[ports]]
+name           = "grpc"
+container_port = 7300
+host_port      = 7300
+host_ip        = "advertise"
+
+[check]
+type     = "tcp"
+port     = "grpc"
+interval = "10s"
+timeout  = "3s"
+failures = 6
+grace    = "20s"
+
+[update]
+max_parallel     = 1
+min_healthy_time = "10s"
+
+[env]
+CT_CONTROLLER_ID  = "${node.id}"
+CT_ETCD_ENDPOINTS = "{{ETCD_ENDPOINTS}}"
+CT_LISTEN         = "0.0.0.0:7300"
+RUST_LOG          = "{{RUST_LOG}}"

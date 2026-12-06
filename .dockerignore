@@ -1,0 +1,7 @@
+target/
+.git/
+deploy/
+docs/
+**/*.rs.bk
+.env
+CLAUDE.local.md

@@ -1,0 +1,69 @@
+# etcd: the cluster's metadata (/cheaptable/v1/, spec §5.1). Three members, one
+# per etcd node (one per AZ). Applied first.
+#
+# Members are named by their node's private address, so one manifest serves all
+# three: ETCD_NAME is ${node.advertise_ip}, and {{ETCD_INITIAL_CLUSTER}} lists
+# the same addresses (from the cell's Terraform output). A replaced etcd node
+# has a new address: remove the old member (etcdctl member remove) and add the
+# new one (member add) before deploying again.
+
+[service]
+id           = "etcd"
+image        = "{{ETCD_IMAGE}}"
+replicas     = 3
+kill_timeout = "30s"
+
+[resources]
+cpu    = {{ETCD_CPU}}
+memory = "{{ETCD_MEMORY}}"
+
+[constraints]
+required_class = "etcd"
+
+[[ports]]
+name           = "client"
+container_port = 2379
+host_port      = 2379
+host_ip        = "advertise"
+
+[[ports]]
+name           = "peer"
+container_port = 2380
+host_port      = 2380
+host_ip        = "advertise"
+
+# On the node's /data (Terraform host_volumes etcd=/data/etcd). single_writer:
+# an update stops the old member before starting the new one.
+[[volumes]]
+type   = "host"
+source = "etcd"
+target = "/var/lib/etcd"
+
+[check]
+type     = "http"
+port     = "client"
+path     = "/health"
+interval = "5s"
+timeout  = "3s"
+failures = 6
+grace    = "20s"
+
+[update]
+max_parallel     = 1    # never more than one member down: quorum is 2 of 3
+min_healthy_time = "30s"
+
+[env]
+ETCD_NAME                        = "${node.advertise_ip}"
+ETCD_DATA_DIR                    = "/var/lib/etcd"
+ETCD_LISTEN_CLIENT_URLS          = "http://0.0.0.0:2379"
+ETCD_ADVERTISE_CLIENT_URLS       = "http://${node.advertise_ip}:2379"
+ETCD_LISTEN_PEER_URLS            = "http://0.0.0.0:2380"
+ETCD_INITIAL_ADVERTISE_PEER_URLS = "http://${node.advertise_ip}:2380"
+ETCD_INITIAL_CLUSTER             = "{{ETCD_INITIAL_CLUSTER}}"
+ETCD_INITIAL_CLUSTER_STATE       = "new"   # ignored once the data dir holds a member
+ETCD_INITIAL_CLUSTER_TOKEN       = "{{CELL_ID}}"
+ETCD_AUTO_COMPACTION_MODE        = "periodic"
+ETCD_AUTO_COMPACTION_RETENTION   = "1h"
+ETCD_QUOTA_BACKEND_BYTES         = "4294967296"
+# Plain HTTP inside the cell's security group. mTLS between members and
+# clients is M4 (spec §8.2), with certificates from the cell's CA.

@@ -1,0 +1,21 @@
+# Copy to terraform.tfvars (git-ignored) and adjust.
+cell_id    = "cheaptable-dev"
+aws_region = "us-west-2"
+az_count   = 3
+
+# Graviton by default; `make images` builds for the same architecture.
+architecture     = "arm64"
+valkvork_version = "0.2.21"
+
+controller = { instance_type = "t4g.small" }
+etcd       = { instance_type = "t4g.small" }
+storage    = { count = 3, instance_type = "i4g.large" } # must have instance-store NVMe
+edge       = { count = 2, instance_type = "t4g.small" }
+
+# Who may reach the NLB; SSH is off unless admin_cidrs is set.
+public_ingress_cidrs = ["0.0.0.0/0"]
+admin_cidrs          = []
+
+# Throwaway cells only:
+# data_bucket_force_destroy = true
+# ecr_force_delete          = true

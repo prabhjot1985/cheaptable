@@ -1,0 +1,70 @@
+# valkv-apg: the public edge (spec §7), behind the NLB on 80/443, in its etcd
+# shard-aware mode. NOT in SERVICES until that mode ships
+# (github.com/VALKV-LABS/valkv-apg/issues/17, milestone M4): deploy it alone
+# with `make deploy SVC=valkv-apg` once it does.
+#
+# One per edge node (static ports): replicas = the edge node count.
+
+[service]
+id           = "valkv-apg"
+image        = "{{APG_IMAGE}}"
+replicas     = {{EDGE_REPLICAS}}
+kill_timeout = "30s"
+
+[resources]
+cpu    = {{APG_CPU}}
+memory = "{{APG_MEMORY}}"
+
+[constraints]
+required_class = "edge"
+
+[[ports]]
+name           = "https"
+container_port = 443
+host_port      = 443
+host_ip        = "advertise"
+
+[[ports]]
+name           = "http"
+container_port = 80
+host_port      = 80
+host_ip        = "advertise"
+
+[[ports]]
+name           = "management"
+container_port = 9100
+host_port      = 8444
+host_ip        = "advertise"
+
+# fjall route cache and certificates (Terraform host_volumes apg=/data/apg).
+[[volumes]]
+type   = "host"
+source = "apg"
+target = "/var/lib/apg"
+
+# Ready = holds a complete route table (from etcd or its fjall copy).
+[check]
+type     = "http"
+port     = "management"
+path     = "/readyz"
+interval = "5s"
+timeout  = "3s"
+failures = 12
+grace    = "10s"
+
+[update]
+max_parallel     = 1   # one edge node at a time; the NLB drains it
+min_healthy_time = "20s"
+
+[env]
+APG_CONFIG_SOURCE      = "etcd"
+APG_ETCD_ENDPOINTS     = "{{ETCD_ENDPOINTS}}"
+APG_ETCD_PREFIX        = "/cheaptable/v1/"
+APG_LISTEN_HTTPS       = "0.0.0.0:443"
+APG_LISTEN_HTTP        = "0.0.0.0:80"
+APG_NODE_ID            = "${node.id}"
+APG_REGION             = "{{REGION}}"
+APG_TRUSTED_PROXIES    = "{{VPC_CIDR}}"
+APG_ACME_EMAIL         = "{{ACME_EMAIL}}"
+APG_ACME_DIRECTORY_URL = "{{ACME_DIRECTORY_URL}}"
+APG_LOG_FORMAT         = "json"

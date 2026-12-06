@@ -1,0 +1,69 @@
+# cheaptable-node: Partition Nodes (spec §1, §4). One per storage node: the
+# ports are static, so replicas = the storage node count (from Terraform).
+# WAL and FoyerCache on the node's instance-store NVMe (/nvme, host volume
+# "nvme"); SlateDB on the cell's S3 bucket through the node's role.
+
+[service]
+id           = "cheaptable-node"
+image        = "{{ECR}}/{{ECR_PREFIX}}cheaptable-node:{{CHEAPTABLE_TAG}}"
+replicas     = {{STORAGE_REPLICAS}}
+kill_timeout = "30s"   # finish the group commit and hand off shards
+
+[resources]
+cpu    = {{NODE_CPU}}
+memory = "{{NODE_MEMORY}}"
+
+[constraints]
+required_class = "storage"
+
+[[ports]]
+name           = "data"
+container_port = 7400
+host_port      = 7400
+host_ip        = "advertise"
+
+[[ports]]
+name           = "wal"
+container_port = 7401
+host_port      = 7401
+host_ip        = "advertise"
+
+# Instance-store NVMe: lost when the instance stops or is replaced, which the
+# design expects (spec §3, FR-4.4): S3 is the durable copy.
+[[volumes]]
+type   = "host"
+source = "nvme"
+target = "/nvme"
+
+[check]
+type     = "tcp"
+port     = "data"
+interval = "5s"
+timeout  = "3s"
+failures = 6
+grace    = "30s"
+
+[update]
+max_parallel     = 1   # one storage node at a time: HA shards keep a quorum
+min_healthy_time = "60s"
+
+# S3 through the node's role (instance metadata).
+[security]
+instance_metadata = true
+
+[secrets]
+# The node's availability zone. Valkvork has no ${node.az}: the public tree's
+# user data writes it to a file (CT_AZ_REF=file:/etc/cheaptable/node/az). The
+# private environments have no such file; there CT_AZ_REF is empty, the line is left
+# out, and cheaptable-node must find its zone itself (IMDS placement/availability-zone).
+CT_AZ = "{{CT_AZ_REF}}"
+
+[env]
+CT_NODE_ID          = "${node.id}"
+CT_LISTEN           = "0.0.0.0:7400"
+CT_WAL_LISTEN       = "0.0.0.0:7401"
+CT_WAL_DIR          = "/nvme/wal"
+CT_CONTROL_ENDPOINT = "{{CONTROL_ENDPOINT}}"
+CT_S3_BUCKET        = "{{DATA_BUCKET}}"
+AWS_REGION          = "{{REGION}}"
+RUST_LOG            = "{{RUST_LOG}}"
