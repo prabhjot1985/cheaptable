@@ -340,6 +340,20 @@ impl ShardStore {
             .map_err(|e| self.slate_err_any(e))
     }
 
+    /// Like [`Self::flushed_position`], but for background maintenance: returns
+    /// `None` instead of reopening a parked shard, and does not count as an access,
+    /// so polling it never keeps an idle shard from parking.
+    pub async fn flushed_position_if_open(&self) -> Result<Option<Position>> {
+        let g = self.inner.read().await;
+        let Some(open) = g.as_ref() else {
+            return Ok(None);
+        };
+        read_position(&open.db, DurabilityLevel::Remote)
+            .await
+            .map(Some)
+            .map_err(|e| self.slate_err_any(e))
+    }
+
     /// Flushes the MemTable to an L0 SSTable now and returns a position that is
     /// durable in S3 afterwards.
     pub async fn flush(&self) -> Result<Position> {

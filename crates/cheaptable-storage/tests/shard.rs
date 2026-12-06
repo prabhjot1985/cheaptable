@@ -308,10 +308,20 @@ async fn park_and_lazy_reopen() {
         .await
         .unwrap();
     assert!(!s.maybe_park().await.unwrap(), "just used");
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Background polling of the flushed position does not count as an access.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(s.flushed_position_if_open().await.unwrap().is_some());
+    }
     assert!(s.maybe_park().await.unwrap());
     assert_eq!(s.state().await, ShardState::Parked);
     assert!(!s.maybe_park().await.unwrap(), "already parked");
+    assert_eq!(s.flushed_position_if_open().await.unwrap(), None);
+    assert_eq!(
+        s.state().await,
+        ShardState::Parked,
+        "polling must not reopen"
+    );
 
     // Parking flushed the MemTable; the next read reopens from S3.
     assert!(s.get("p", "a", NOW).await.unwrap().is_some());
