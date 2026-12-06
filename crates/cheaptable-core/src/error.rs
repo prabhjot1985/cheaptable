@@ -8,6 +8,10 @@ pub enum CoreError {
     EntityTooLarge(usize),
     #[error("too many properties: {0} (max {max})", max = crate::entity::MAX_PROPERTIES)]
     TooManyProperties(usize),
+    #[error("invalid property name: {0}")]
+    InvalidPropertyName(&'static str),
+    #[error("invalid entity group transaction: {0}")]
+    InvalidBatch(&'static str),
     #[error("invalid shard count: {0} (must be 1..=1024)")]
     InvalidShardCount(u32),
     #[error("codec error: {0}")]

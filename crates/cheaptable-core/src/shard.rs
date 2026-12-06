@@ -71,10 +71,36 @@ mod tests {
         assert!(split_ranges(1025).is_err());
     }
 
+    /// `(PartitionKey, xxh3_64, shard for 3 / 6 / 1024 shards)`. Hashes come from the
+    /// reference C xxHash (`python xxhash.xxh3_64_intdigest`), so these pin both the
+    /// hash and the range split; CI runs them on x86_64 (Linux) and aarch64 (macOS).
+    const GOLDEN: [(&str, u64, [u32; 3]); 5] = [
+        ("", 0x2d06800538d394c2, [0, 1, 180]),
+        ("a", 0xe6c632b61e964e1f, [2, 5, 923]),
+        ("tenant_1", 0x40b0aca1da0afa2e, [0, 1, 258]),
+        ("user#42", 0x2c804a0ed36d6076, [0, 1, 178]),
+        ("ünïcødé", 0x76ff80bbd5b8aa91, [1, 2, 475]),
+    ];
+
     #[test]
-    fn hash_is_stable_across_platforms() {
-        // Golden value pins xxh3_64 so routing never silently changes.
-        assert_eq!(partition_hash(""), 0x2D06800538D394C2);
+    fn golden_routing_is_stable_across_platforms() {
+        for (pk, hash, shards) in GOLDEN {
+            assert_eq!(partition_hash(pk), hash, "hash of {pk:?}");
+            for (n, want) in [3, 6, 1024].into_iter().zip(shards) {
+                let ranges = split_ranges(n).unwrap();
+                assert_eq!(
+                    shard_for_key(&ranges, pk).unwrap().shard_id,
+                    want,
+                    "{pk:?} with {n} shards"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn long_key_hash_matches_reference() {
+        // Exercises xxh3's >240-byte code path.
+        assert_eq!(partition_hash(&"x".repeat(1000)), 0xc0a4877b962cba82);
     }
 
     proptest! {
@@ -82,6 +108,16 @@ mod tests {
         fn every_key_routes(pk in ".{1,64}", n in 1u32..=1024) {
             let r = split_ranges(n).unwrap();
             prop_assert!(shard_for_key(&r, &pk).is_some());
+        }
+
+        /// Binary search agrees with a linear scan, and every range is non-empty.
+        #[test]
+        fn routing_matches_linear_scan(h in any::<u64>(), n in 1u32..=1024) {
+            let r = split_ranges(n).unwrap();
+            prop_assert!(r.iter().all(|x| x.hash_start <= x.hash_end));
+            let idx = r.partition_point(|x| x.hash_end < h);
+            let linear = r.iter().position(|x| x.contains(h));
+            prop_assert_eq!(Some(idx), linear);
         }
     }
 }

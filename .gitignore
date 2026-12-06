@@ -6,3 +6,6 @@
 *.seg
 /data/
 .env
+spec.md
+docs/spec.md
+docs/build-plan.md
