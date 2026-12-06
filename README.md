@@ -58,9 +58,11 @@ make deploy IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # valkvork apply, in o
 
 ## Status
 
-Scaffolding for **M0 (Foundation & Wire Contracts)**. Implemented so far: protobuf contracts,
-order-preserving key codec, xxh3 contiguous shard ranges, CTWL frame codec with torn-tail
-recovery scan, etcd key layout, placement scoring. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
+**M0 (Foundation & Wire Contracts)** is done: protobuf contracts, order-preserving key codec,
+xxh3 contiguous shard ranges, CTWL frame codec, etcd key layout, placement scoring.
+**M1** is in progress: the `cheaptable-wal` shard journal is done (group commit, `io_uring` +
+`O_DIRECT` with a portable fallback, ring-buffer segments, crash recovery, epoch fencing);
+storage and the node data plane are next. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
 for the milestone plan.
 
 | Milestone | Focus |

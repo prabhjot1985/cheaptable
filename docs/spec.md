@@ -427,7 +427,7 @@ CheapTable leverages SlateDB's immutable S3 SSTables, **Checkpoints** (metadata-
 
 ### 10.1 Binary NVMe WAL Frame & Ring Buffer Format (`cheaptable-wal`)
 `cheaptable-wal` is built by extracting and adapting the hot-path journal engine (`WalrusJournal` / `WalrusUringJournal`) from `folio` (internal, archived):
-* **Reused from `folio`:** Pipelined group-commit batching, Linux `io_uring` (`IORING_OP_WRITE` + `IORING_OP_FSYNC`) with 4 KiB-aligned `O_DIRECT` buffers (and portable `tokio::fs` fallback for macOS dev), `CRC32C` frame integrity, and startup torn-tail crash truncation.
+* **Reused from `folio`:** Pipelined group-commit batching, Linux `io_uring` (`IORING_OP_WRITE` + `IORING_OP_FSYNC`) with 4 KiB-aligned `O_DIRECT` buffers (and a portable `pwrite` + `fdatasync` fallback for macOS dev and kernels/sandboxes that block `io_uring`), `CRC32C` frame integrity, and startup torn-tail crash truncation.
 * **Simplified vs. `folio`:** BookKeeper ledger primitives (`/folio/id-gen`, ledger rotation/history, `Auditor`/`Worker` recovery, and local `FjallIndex` entry indexing) are **removed**. Each shard instead uses pre-zeroed `64 MB` NVMe ring-buffer segment files (`wal_<start_lsn:020>.seg`) keyed strictly by `(Epoch, LSN)` and reclaimed via `TRUNCATE(max_lsn)` once SlateDB confirms S3 L0 persistence.
 
 ```text
@@ -447,6 +447,9 @@ CheapTable leverages SlateDB's immutable S3 SSTables, **Checkpoints** (metadata-
 * **TimestampMs:** Monotonic HLC/UTC millisecond timestamp assigned by Primary on group commit (used for `PREMIUM_PITR` point-in-time cutoffs).
 * **Flags:** `bit 0 = EGT_ATOMIC_BATCH`, `bit 1 = COMPRESSED_LZ4`, `bit 2 = CHECKPOINT_MARKER`.
 * **Recovery Rule:** On startup/failover, scan forward from `manifest.flushed_lsn`; validate `HeaderCRC` and `PayloadCRC32C`. Upon the first invalid/torn tail frame, truncate the segment at the offset of the last valid frame's end.
+* **Gapless LSNs:** Recovery also stops at the first frame whose LSN is not exactly the previous LSN + 1, or whose epoch is lower than the previous frame's. Segments after the stopping point are deleted (they were never acknowledged: a batch is acked only after every segment it touched is `fdatasync`ed), and the rest of the active segment is zeroed so a torn batch can never be spliced onto frames written after restart.
+* **Ring-buffer reuse:** `TRUNCATE` renames reclaimed segments to `spare_<n>.seg` and reuses them for rotation without re-zeroing; their stale frames carry LSNs below the new segment's start and are ignored by the gapless rule. A background thread keeps a pre-zeroed spare ready so rotation never zeroes 64 MB on the hot path.
+* **Writes:** each group commit is one 4 KiB-aligned write, zero-padded to the block boundary, plus one `fdatasync`; the next flush starts on the following block, so a write never touches a block holding acknowledged frames (as in folio's `LsmcJournal`). Recovery skips the padding. A failed write or `fdatasync` poisons the journal until the shard is reopened and recovered.
 
 ### 10.2 SlateDB Key & Value Encoding (`cheaptable-storage`)
 Because every shard has its own dedicated `slatedb::Db` instance at its own S3 prefix, keys inside SlateDB only need `(PartitionKey, RowKey)`:
@@ -540,7 +543,7 @@ cheaptable/
 
 #### M1: NVMe WAL & Single-Node Storage Engine — Non-HA E2E (Weeks 3–5)
 * **Tasks:**
-  1. Build `cheaptable-wal` by extracting/adapting `WalrusJournal` and `WalrusUringJournal` from `folio`: replace BookKeeper `(ledger_id, entry_id)` metadata with `(Epoch, LSN, TimestampMs)` framing, preallocated `64 MB` NVMe ring-buffer segments, group-commit batcher (`1–2 ms` / `64 KB` window), `io_uring` `O_DIRECT` 4 KiB-aligned writes + `IORING_OP_FSYNC` (with portable `tokio::fs` fallback for macOS dev environments), `CRC32C` frame validation, and torn-tail truncation on recovery.
+  1. Build `cheaptable-wal` by extracting/adapting `WalrusJournal` and `WalrusUringJournal` from `folio`: replace BookKeeper `(ledger_id, entry_id)` metadata with `(Epoch, LSN, TimestampMs)` framing, preallocated `64 MB` NVMe ring-buffer segments, group-commit batcher (`1–2 ms` / `64 KB` window), `io_uring` `O_DIRECT` 4 KiB-aligned writes + `IORING_OP_FSYNC` (with a portable `pwrite` + `fdatasync` fallback for macOS dev environments), `CRC32C` frame validation, and torn-tail truncation on recovery.
   2. Build `cheaptable-storage`: per-shard `slatedb::Db` lifecycle, S3 `ObjectStore` integration (tested locally against S3-compatible MinIO/LocalStack), `FoyerCache` hybrid RAM/NVMe configuration, lazy TTL enforcement, idle shard parking/unparking, and `MergeOperator` wiring.
   3. Build single-node `cheaptable-node` supporting `Insert`, `Get`, `Update` (`If-Match`), `Merge`, `Upsert`, `Delete`, `Query` (range scan + pagination), and `EGT` (atomic <= 100-entity `PK` batch), plus `NON_HA_SINGLE_NODE` mode (`FSYNC` and `BUFFERED`).
 * **Exit Criteria:** Integration suite passes all CRUD, EGT atomicity, TTL expiry, and crash recovery tests (both intact-NVMe tail replay and lost-NVMe cold S3 recovery for Non-HA).

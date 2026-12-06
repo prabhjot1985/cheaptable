@@ -37,6 +37,28 @@ pub struct FrameHeader {
     pub len: u32,
 }
 
+impl FrameHeader {
+    /// The 40-byte on-disk header, `HeaderCRC` included.
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut h = [0u8; HEADER_LEN];
+        h[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+        h[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        h[6..8].copy_from_slice(&self.flags.0.to_le_bytes());
+        h[8..16].copy_from_slice(&self.epoch.to_le_bytes());
+        h[16..24].copy_from_slice(&self.lsn.to_le_bytes());
+        h[24..32].copy_from_slice(&self.timestamp_ms.to_le_bytes());
+        h[32..36].copy_from_slice(&self.len.to_le_bytes());
+        let crc = crc32c::crc32c(&h[..36]);
+        h[36..40].copy_from_slice(&crc.to_le_bytes());
+        h
+    }
+}
+
+/// Whether `buf` starts with the CTWL magic (a frame, torn or whole, begins here).
+pub fn starts_with_magic(buf: &[u8]) -> bool {
+    buf.len() >= 4 && buf[..4] == MAGIC.to_le_bytes()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub header: FrameHeader,
@@ -63,16 +85,7 @@ impl Frame {
     }
 
     pub fn encode(&self, out: &mut BytesMut) {
-        let start = out.len();
-        out.put_u32_le(MAGIC);
-        out.put_u16_le(VERSION);
-        out.put_u16_le(self.header.flags.0);
-        out.put_u64_le(self.header.epoch);
-        out.put_u64_le(self.header.lsn);
-        out.put_u64_le(self.header.timestamp_ms);
-        out.put_u32_le(self.header.len);
-        let hcrc = crc32c::crc32c(&out[start..start + HEADER_LEN - 4]);
-        out.put_u32_le(hcrc);
+        out.put_slice(&self.header.encode());
         out.put_slice(&self.payload);
         out.put_u32_le(crc32c::crc32c(&self.payload));
     }
@@ -123,6 +136,7 @@ impl Frame {
 
 /// Scans frames from `buf`, stopping at the first torn/corrupt frame.
 /// Returns valid frames and the byte offset at which to truncate (spec §10.1 recovery rule).
+/// Recovery additionally requires gapless LSNs (see `journal`); this is the raw check.
 pub fn scan_valid_prefix(buf: &[u8]) -> (Vec<Frame>, usize) {
     let mut frames = Vec::new();
     let mut off = 0;
