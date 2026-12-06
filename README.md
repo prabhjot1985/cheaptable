@@ -22,10 +22,10 @@ crates/
   cheaptable-node/          Partition Node daemon (Primary / Backup sink / Non-HA owner)
   cheaptable-control/       etcd schema, AZ-aware placement, table sagas, failover
   cheaptable-compactor/     Spot CompactionWorker binary
-tests/integration/          MinIO + etcd cluster tests
+tests/integration/          LocalStack S3 + etcd cluster tests
 tests/chaos/                Fault-injection suite
 Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
-deploy/local/               Local dev stack (3-node etcd + MinIO)
+deploy/local/               Local dev stack (3-node etcd + LocalStack S3)
 deploy/aws/                 AWS: Terraform for a Valkvork cell + Valkvork workload manifests
 ```
 
@@ -61,8 +61,10 @@ make deploy IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # valkvork apply, in o
 **M0 (Foundation & Wire Contracts)** is done: protobuf contracts, order-preserving key codec,
 xxh3 contiguous shard ranges, CTWL frame codec, etcd key layout, placement scoring.
 **M1** is in progress: the `cheaptable-wal` shard journal is done (group commit, `io_uring` +
-`O_DIRECT` with a portable fallback, ring-buffer segments, crash recovery, epoch fencing);
-storage and the node data plane are next. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
+`O_DIRECT` with a portable fallback, ring-buffer segments, crash recovery, epoch fencing), and
+so is `cheaptable-storage` (per-shard SlateDB with its WAL off, WAL-ordered batch apply, merge
+operator, lazy TTL, range queries, `FoyerCache`, idle parking, cold S3 recovery); the node data
+plane is next. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
 for the milestone plan.
 
 | Milestone | Focus |

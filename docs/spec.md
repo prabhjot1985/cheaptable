@@ -504,11 +504,11 @@ cheaptable/
 │   ├── cheaptable-control/     # Leader-elected controller, etcd schema/txns, AZ placement, failover state machine
 │   └── cheaptable-compactor/   # Dedicated Spot CompactionWorker binary (SlateDB remote compaction + S3 GC)
 ├── tests/
-│   ├── integration/            # Local MinIO/S3 + 3-node etcd + multi-node cluster tests
+│   ├── integration/            # Local LocalStack S3 + 3-node etcd + multi-node cluster tests
 │   └── chaos/                  # Fault injection (kill -9, AZ network partition, stale epoch, proxy failover)
 ├── Dockerfile                  # One image per binary (--build-arg BIN=cheaptable-node|control|compactor)
 └── deploy/
-    ├── local/                  # docker compose: 3-node etcd + MinIO
+    ├── local/                  # docker compose: 3-node etcd + LocalStack (S3)
     └── aws/                    # Terraform (stock Ubuntu + Valkvork release) + Valkvork manifests (§14)
 ```
 
@@ -544,7 +544,7 @@ cheaptable/
 #### M1: NVMe WAL & Single-Node Storage Engine — Non-HA E2E (Weeks 3–5)
 * **Tasks:**
   1. Build `cheaptable-wal` by extracting/adapting `WalrusJournal` and `WalrusUringJournal` from `folio`: replace BookKeeper `(ledger_id, entry_id)` metadata with `(Epoch, LSN, TimestampMs)` framing, preallocated `64 MB` NVMe ring-buffer segments, group-commit batcher (`1–2 ms` / `64 KB` window), `io_uring` `O_DIRECT` 4 KiB-aligned writes + `IORING_OP_FSYNC` (with a portable `pwrite` + `fdatasync` fallback for macOS dev environments), `CRC32C` frame validation, and torn-tail truncation on recovery.
-  2. Build `cheaptable-storage`: per-shard `slatedb::Db` lifecycle, S3 `ObjectStore` integration (tested locally against S3-compatible MinIO/LocalStack), `FoyerCache` hybrid RAM/NVMe configuration, lazy TTL enforcement, idle shard parking/unparking, and `MergeOperator` wiring.
+  2. Build `cheaptable-storage`: per-shard `slatedb::Db` lifecycle, S3 `ObjectStore` integration (tested locally against LocalStack S3), `FoyerCache` hybrid RAM/NVMe configuration, lazy TTL enforcement, idle shard parking/unparking, and `MergeOperator` wiring.
   3. Build single-node `cheaptable-node` supporting `Insert`, `Get`, `Update` (`If-Match`), `Merge`, `Upsert`, `Delete`, `Query` (range scan + pagination), and `EGT` (atomic <= 100-entity `PK` batch), plus `NON_HA_SINGLE_NODE` mode (`FSYNC` and `BUFFERED`).
 * **Exit Criteria:** Integration suite passes all CRUD, EGT atomicity, TTL expiry, and crash recovery tests (both intact-NVMe tail replay and lost-NVMe cold S3 recovery for Non-HA).
 

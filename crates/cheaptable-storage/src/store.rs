@@ -1,0 +1,557 @@
+//! Per-shard `slatedb::Db` lifecycle (spec FR-3, §10.2).
+//!
+//! # Applied position
+//! SlateDB's own WAL is disabled (FR-3.1): the shard's NVMe journal
+//! (`cheaptable-wal`) is the only log. Every applied WAL frame writes its
+//! `(epoch, lsn)` under [`APPLIED_POSITION_KEY`] in the *same* `WriteBatch` as its
+//! mutations, so whatever L0 SSTable carries a frame's data also carries its
+//! position. After a crash or cold S3 recovery, reading that key gives the last LSN
+//! already in S3 (`manifest.flushed_lsn` in the spec): WAL replay starts after it,
+//! and `TRUNCATE` may reclaim everything at or below it.
+//!
+//! The key `0x00 0x00 ...` can never collide with entity keys: the key codec
+//! always follows a `0x00` byte with `0xFF` (escape) or `0x01` (terminator).
+//!
+//! # TTL
+//! Enforced lazily on reads: expired entities are filtered out. SlateDB's own TTL is
+//! deliberately *not* used: a later merge operand may extend an entity's
+//! `expires_at`, so SlateDB dropping the base on its own clock would change merge
+//! results. Physical purge belongs to a compaction filter (M5).
+//!
+//! # Parking
+//! An idle shard's `Db` is closed (flushing its MemTable to S3) by
+//! [`ShardStore::maybe_park`] and reopened lazily by the next read or write (FR-3.7).
+
+use std::ops::Bound;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use cheaptable_core::key::{decode_key, encode_key, partition_range};
+use cheaptable_core::merge::{MergeOperand, encode_ops, resolve};
+use cheaptable_core::value::{StoredValue, encode_value};
+use slatedb::config::{DurabilityLevel, ReadOptions, Settings, WriteOptions};
+use slatedb::db_cache::DbCache;
+use slatedb::object_store::ObjectStore;
+use slatedb::{Db, WriteBatch};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
+use tokio::task::JoinHandle;
+
+use crate::cache::cache_id;
+use crate::merge::CheapTableMergeOperator;
+use crate::{Result, StorageError};
+
+/// Reserved SlateDB key holding the last applied WAL [`Position`].
+pub const APPLIED_POSITION_KEY: &[u8] = b"\x00\x00applied_position";
+
+/// Most entities one [`ShardStore::query`] page returns (FR-5.3).
+pub const MAX_PAGE_ENTITIES: usize = 1000;
+/// Soft cap on one page's encoded entity bytes (FR-5.3); a page always holds at
+/// least one entity.
+pub const MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// A WAL frame's identity: `(Epoch, LSN)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Position {
+    pub epoch: u64,
+    pub lsn: u64,
+}
+
+impl Position {
+    fn encode(self) -> [u8; 16] {
+        let mut b = [0; 16];
+        b[..8].copy_from_slice(&self.epoch.to_le_bytes());
+        b[8..].copy_from_slice(&self.lsn.to_le_bytes());
+        b
+    }
+
+    fn decode(b: &[u8]) -> Result<Self> {
+        let b: &[u8; 16] = b.try_into().map_err(|_| StorageError::CorruptPosition)?;
+        Ok(Self {
+            epoch: u64::from_le_bytes(b[..8].try_into().expect("8 bytes")),
+            lsn: u64::from_le_bytes(b[8..].try_into().expect("8 bytes")),
+        })
+    }
+}
+
+/// One resolved write. The node turns client operations into mutations (checking
+/// preconditions against current state) before they are framed into the WAL.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mutation {
+    /// Insert / Update / InsertOrReplace: the full new entity.
+    Put {
+        pk: String,
+        rk: String,
+        value: StoredValue,
+    },
+    /// Merge / InsertOrMerge.
+    Merge {
+        pk: String,
+        rk: String,
+        operand: MergeOperand,
+    },
+    Delete {
+        pk: String,
+        rk: String,
+    },
+}
+
+/// One page of a partition range query.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Page {
+    /// `(RowKey, entity)` in RowKey order.
+    pub entities: Vec<(String, StoredValue)>,
+    /// Inclusive start RowKey of the next page; `None` when the range is exhausted.
+    pub next_rk: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShardStoreConfig {
+    /// MemTable size that triggers an L0 flush (FR-3.2).
+    pub memtable_flush_bytes: usize,
+    /// Oldest unflushed write's age that triggers an L0 flush (FR-3.2).
+    pub memtable_flush_age: Duration,
+    /// Close the `Db` after this long without reads or writes (FR-3.7).
+    pub idle_park_after: Duration,
+    /// SlateDB manifest poll interval: detects fencing and compaction output (FR-3.7).
+    pub manifest_poll_interval: Duration,
+    /// Unflushed bytes before SlateDB applies write backpressure.
+    pub max_unflushed_bytes: usize,
+    /// Run SlateDB's compactor in-process. M1 has no remote `CompactionWorker`
+    /// yet (M5), so this defaults to `true`.
+    pub embedded_compaction: bool,
+}
+
+impl Default for ShardStoreConfig {
+    fn default() -> Self {
+        Self {
+            memtable_flush_bytes: 32 * 1024 * 1024,
+            memtable_flush_age: Duration::from_secs(30),
+            idle_park_after: Duration::from_secs(300),
+            manifest_poll_interval: Duration::from_secs(1),
+            max_unflushed_bytes: 256 * 1024 * 1024,
+            embedded_compaction: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShardState {
+    Parked,
+    Open,
+    Fenced,
+}
+
+struct Open {
+    db: Db,
+    /// Last applied position; the lock also serialises applies into LSN order.
+    applied: Mutex<Position>,
+    flusher: JoinHandle<()>,
+}
+
+/// Handle to one shard's embedded SlateDB instance.
+pub struct ShardStore {
+    prefix: String,
+    object_store: Arc<dyn ObjectStore>,
+    cache: Option<Arc<dyn DbCache>>,
+    config: ShardStoreConfig,
+    inner: RwLock<Option<Open>>,
+    fenced: AtomicBool,
+    clock: Instant,
+    last_access_ms: AtomicU64,
+    /// Clock ms of the oldest write not yet flushed by the age flusher; 0 = clean.
+    dirty_since_ms: Arc<AtomicU64>,
+}
+
+impl ShardStore {
+    /// Creates a parked handle; the `Db` opens on first use or [`Self::open`].
+    pub fn new(
+        object_store: Arc<dyn ObjectStore>,
+        prefix: impl Into<String>,
+        cache: Option<Arc<dyn DbCache>>,
+        config: ShardStoreConfig,
+    ) -> Self {
+        Self {
+            prefix: prefix.into(),
+            object_store,
+            cache,
+            config,
+            inner: RwLock::new(None),
+            fenced: AtomicBool::new(false),
+            clock: Instant::now(),
+            last_access_ms: AtomicU64::new(0),
+            dirty_since_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub fn config(&self) -> &ShardStoreConfig {
+        &self.config
+    }
+
+    pub async fn state(&self) -> ShardState {
+        if self.fenced.load(Ordering::Acquire) {
+            ShardState::Fenced
+        } else if self.inner.read().await.is_some() {
+            ShardState::Open
+        } else {
+            ShardState::Parked
+        }
+    }
+
+    /// Opens the `Db` if parked and returns the applied position: the last LSN in S3
+    /// right after a cold open. Replay the WAL from `lsn + 1`.
+    pub async fn open(&self) -> Result<Position> {
+        let open = self.open_guard().await?;
+        Ok(*open.applied.lock().await)
+    }
+
+    /// Applies one WAL frame's mutations atomically, in a single `WriteBatch`.
+    ///
+    /// Frames must arrive in LSN order. A frame at or below the applied LSN is
+    /// skipped (`Ok(false)`), making WAL replay idempotent; a gap is an error.
+    pub async fn apply(&self, pos: Position, mutations: &[Mutation]) -> Result<bool> {
+        let open = self.open_guard().await?;
+        let mut applied = open.applied.lock().await;
+        if pos.lsn <= applied.lsn {
+            return Ok(false);
+        }
+        if pos.lsn != applied.lsn + 1 {
+            return Err(StorageError::LsnGap {
+                expected: applied.lsn + 1,
+                got: pos.lsn,
+            });
+        }
+        if pos.epoch < applied.epoch {
+            return Err(StorageError::StaleEpoch {
+                got: pos.epoch,
+                applied: applied.epoch,
+            });
+        }
+        let mut batch = WriteBatch::new();
+        for m in mutations {
+            match m {
+                Mutation::Put { pk, rk, value } => {
+                    batch.put(encode_key(pk, rk)?, encode_value(value)?);
+                }
+                Mutation::Merge { pk, rk, operand } => {
+                    batch.merge(
+                        encode_key(pk, rk)?,
+                        encode_ops(std::slice::from_ref(operand))?,
+                    );
+                }
+                Mutation::Delete { pk, rk } => batch.delete(encode_key(pk, rk)?),
+            }
+        }
+        batch.put(APPLIED_POSITION_KEY, pos.encode());
+        open.db
+            .write_with_options(batch, &WriteOptions::default())
+            .await
+            .map_err(|e| self.slate_err(e))?;
+        *applied = pos;
+        let _ = self.dirty_since_ms.compare_exchange(
+            0,
+            self.now_ms().max(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        Ok(true)
+    }
+
+    /// Point read with lazy TTL: an entity expired at `now_ms` is not found.
+    pub async fn get(&self, pk: &str, rk: &str, now_ms: i64) -> Result<Option<StoredValue>> {
+        let key = encode_key(pk, rk)?;
+        let open = self.open_guard().await?;
+        let raw = open.db.get(&key).await.map_err(|e| self.slate_err(e))?;
+        Ok(match raw {
+            Some(b) => resolve(&b)?.filter(|v| !v.is_expired(now_ms)),
+            None => None,
+        })
+    }
+
+    /// Ordered RowKey range scan within one PartitionKey, skipping deleted and
+    /// expired entities. `limit` is clamped to `1..=MAX_PAGE_ENTITIES`.
+    pub async fn query(
+        &self,
+        pk: &str,
+        start: Bound<&str>,
+        end: Bound<&str>,
+        limit: usize,
+        now_ms: i64,
+    ) -> Result<Page> {
+        let (pstart, pend) = partition_range(pk)?;
+        let enc = |rk: &str| encode_key(pk, rk);
+        let lo = match start {
+            Bound::Unbounded => Bound::Included(pstart),
+            Bound::Included(rk) => Bound::Included(enc(rk)?),
+            Bound::Excluded(rk) => Bound::Excluded(enc(rk)?),
+        };
+        let hi = match end {
+            Bound::Unbounded => Bound::Excluded(pend),
+            Bound::Included(rk) => Bound::Included(enc(rk)?),
+            Bound::Excluded(rk) => Bound::Excluded(enc(rk)?),
+        };
+        if range_is_empty(&lo, &hi) {
+            return Ok(Page::default());
+        }
+        let limit = limit.clamp(1, MAX_PAGE_ENTITIES);
+
+        let open = self.open_guard().await?;
+        let mut it = open
+            .db
+            .scan((lo, hi))
+            .await
+            .map_err(|e| self.slate_err(e))?;
+        let mut page = Page::default();
+        let mut bytes = 0usize;
+        while let Some(kv) = it.next().await.map_err(|e| self.slate_err(e))? {
+            let (_, rk) = decode_key(&kv.key)?;
+            let full = page.entities.len() >= limit
+                || (!page.entities.is_empty() && bytes + kv.value.len() > MAX_PAGE_BYTES);
+            if full {
+                page.next_rk = Some(rk.to_owned());
+                break;
+            }
+            let Some(v) = resolve(&kv.value)? else {
+                continue;
+            };
+            if v.is_expired(now_ms) {
+                continue;
+            }
+            bytes += kv.value.len();
+            page.entities.push((rk.to_owned(), v));
+        }
+        Ok(page)
+    }
+
+    /// Last applied position (in memory; may not be in S3 yet).
+    pub async fn applied_position(&self) -> Result<Position> {
+        self.open().await
+    }
+
+    /// Last position durably in S3: the WAL may be truncated up to its LSN (FR-3.4).
+    pub async fn flushed_position(&self) -> Result<Position> {
+        let open = self.open_guard().await?;
+        read_position(&open.db, DurabilityLevel::Remote)
+            .await
+            .map_err(|e| self.slate_err_any(e))
+    }
+
+    /// Flushes the MemTable to an L0 SSTable now and returns a position that is
+    /// durable in S3 afterwards.
+    pub async fn flush(&self) -> Result<Position> {
+        let open = self.open_guard().await?;
+        let pos = *open.applied.lock().await;
+        self.dirty_since_ms.store(0, Ordering::Release);
+        open.db.flush().await.map_err(|e| self.slate_err(e))?;
+        Ok(pos)
+    }
+
+    /// Closes the `Db`, flushing the MemTable to S3. The next operation reopens it.
+    pub async fn park(&self) -> Result<()> {
+        let mut g = self.inner.write().await;
+        let Some(open) = g.take() else {
+            return Ok(());
+        };
+        open.flusher.abort();
+        self.dirty_since_ms.store(0, Ordering::Release);
+        tracing::debug!(prefix = %self.prefix, "parking shard");
+        open.db.close().await.map_err(|e| self.slate_err(e))
+    }
+
+    /// Parks the shard if it has been idle for `idle_park_after`. Returns whether it
+    /// parked. The node calls this periodically for every shard it hosts.
+    pub async fn maybe_park(&self) -> Result<bool> {
+        let idle = self
+            .now_ms()
+            .saturating_sub(self.last_access_ms.load(Ordering::Acquire));
+        if idle < self.config.idle_park_after.as_millis() as u64 {
+            return Ok(false);
+        }
+        // Skip if an operation holds the shard; it is not idle.
+        let Ok(g) = self.inner.try_read() else {
+            return Ok(false);
+        };
+        if g.is_none() {
+            return Ok(false);
+        }
+        drop(g);
+        self.park().await?;
+        Ok(true)
+    }
+
+    /// Closes the shard for good (same as [`Self::park`]).
+    pub async fn close(&self) -> Result<()> {
+        self.park().await
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.clock.elapsed().as_millis() as u64
+    }
+
+    fn touch(&self) {
+        self.last_access_ms.store(self.now_ms(), Ordering::Release);
+    }
+
+    fn slate_err(&self, e: slatedb::Error) -> StorageError {
+        if StorageError::is_fenced(&e) {
+            self.fenced.store(true, Ordering::Release);
+            return StorageError::Fenced;
+        }
+        StorageError::Slate(e)
+    }
+
+    fn slate_err_any(&self, e: StorageError) -> StorageError {
+        match e {
+            StorageError::Slate(e) => self.slate_err(e),
+            e => e,
+        }
+    }
+
+    async fn open_guard(&self) -> Result<RwLockReadGuard<'_, Open>> {
+        loop {
+            if self.fenced.load(Ordering::Acquire) {
+                return Err(StorageError::Fenced);
+            }
+            let g = self.inner.read().await;
+            if let Ok(g) = RwLockReadGuard::try_map(g, Option::as_ref) {
+                self.touch();
+                return Ok(g);
+            }
+            let mut w = self.inner.write().await;
+            if w.is_none() {
+                *w = Some(self.open_db().await?);
+            }
+        }
+    }
+
+    async fn open_db(&self) -> Result<Open> {
+        let mut settings = Settings {
+            wal_enabled: false,
+            l0_sst_size_bytes: self.config.memtable_flush_bytes,
+            manifest_poll_interval: self.config.manifest_poll_interval,
+            max_unflushed_bytes: self.config.max_unflushed_bytes,
+            ..Settings::default()
+        };
+        if !self.config.embedded_compaction {
+            settings.compactor_options = None;
+        }
+        let path = self.prefix.trim_end_matches('/').to_owned();
+        let mut b = Db::builder(path, Arc::clone(&self.object_store))
+            .with_settings(settings)
+            .with_merge_operator(Arc::new(CheapTableMergeOperator));
+        if let Some(c) = &self.cache {
+            b = b.with_db_cache(Arc::clone(c), cache_id(&self.prefix));
+        }
+        // TODO(M3): EpochClaim — open with the shard's etcd epoch (FR-3.3, FR-4.3).
+        let db = b.build().await.map_err(|e| self.slate_err(e))?;
+        let applied = match read_position(&db, DurabilityLevel::Memory).await {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = db.close().await;
+                return Err(self.slate_err_any(e));
+            }
+        };
+        tracing::debug!(prefix = %self.prefix, ?applied, "opened shard");
+        let flusher = tokio::spawn(age_flusher(
+            db.clone(),
+            Arc::clone(&self.dirty_since_ms),
+            self.clock,
+            self.config.memtable_flush_age,
+        ));
+        Ok(Open {
+            db,
+            applied: Mutex::new(applied),
+            flusher,
+        })
+    }
+}
+
+impl Drop for ShardStore {
+    fn drop(&mut self) {
+        if let Some(open) = self.inner.get_mut().take() {
+            open.flusher.abort();
+        }
+    }
+}
+
+async fn read_position(db: &Db, level: DurabilityLevel) -> Result<Position> {
+    let opts = ReadOptions::default().with_durability_filter(level);
+    match db.get_with_options(APPLIED_POSITION_KEY, &opts).await? {
+        Some(b) => Position::decode(&b),
+        None => Ok(Position::default()),
+    }
+}
+
+fn range_is_empty(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
+    match (lo, hi) {
+        (Bound::Included(a), Bound::Included(b)) => a > b,
+        (Bound::Included(a) | Bound::Excluded(a), Bound::Excluded(b))
+        | (Bound::Excluded(a), Bound::Included(b)) => a >= b,
+        _ => false,
+    }
+}
+
+/// Flushes the MemTable once its oldest unflushed write is `age` old (FR-3.2).
+/// The size trigger is SlateDB's own `l0_sst_size_bytes`.
+async fn age_flusher(db: Db, dirty_since_ms: Arc<AtomicU64>, clock: Instant, age: Duration) {
+    let tick = (age / 4).max(Duration::from_millis(10));
+    let age_ms = age.as_millis() as u64;
+    let mut t = tokio::time::interval(tick);
+    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        t.tick().await;
+        let since = dirty_since_ms.load(Ordering::Acquire);
+        let now = clock.elapsed().as_millis() as u64;
+        if since == 0 || now.saturating_sub(since) < age_ms {
+            continue;
+        }
+        dirty_since_ms.store(0, Ordering::Release);
+        if let Err(e) = db.flush().await {
+            if matches!(e.kind(), slatedb::ErrorKind::Closed(_)) {
+                return;
+            }
+            tracing::warn!(error = %e, "age-triggered memtable flush failed");
+            let _ = dirty_since_ms.compare_exchange(0, since, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn position_roundtrip() {
+        let p = Position { epoch: 3, lsn: 99 };
+        assert_eq!(Position::decode(&p.encode()).unwrap(), p);
+        assert!(Position::decode(b"short").is_err());
+    }
+
+    #[test]
+    fn reserved_key_never_collides() {
+        // Entity keys never contain 0x00 0x00, and sort after the reserved key.
+        let k = encode_key("\0", "\0").unwrap();
+        assert!(!k.windows(2).any(|w| w == [0, 0]));
+        assert!(APPLIED_POSITION_KEY < k.as_slice());
+    }
+
+    #[test]
+    fn empty_ranges() {
+        let a = || b"a".to_vec();
+        let b = || b"b".to_vec();
+        assert!(range_is_empty(&Bound::Included(b()), &Bound::Included(a())));
+        assert!(range_is_empty(&Bound::Included(a()), &Bound::Excluded(a())));
+        assert!(!range_is_empty(
+            &Bound::Included(a()),
+            &Bound::Included(a())
+        ));
+        assert!(!range_is_empty(
+            &Bound::Excluded(a()),
+            &Bound::Excluded(b())
+        ));
+    }
+}

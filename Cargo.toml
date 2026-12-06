@@ -25,7 +25,7 @@ cheaptable-wal = { path = "crates/cheaptable-wal" }
 cheaptable-storage = { path = "crates/cheaptable-storage" }
 
 # Storage engine — pinned per spec §11 (rolling single-minor upgrades only)
-slatedb = "=0.18.1"
+slatedb = { version = "=0.18.1", features = ["wal_disable"] }
 foyer = "0.22"
 fjall = "3"
 
