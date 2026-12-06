@@ -1,0 +1,116 @@
+#!/bin/bash
+# First boot only (cloud-init): install Docker, the AWS CLI and Valkvork
+# ${valkvork_version}, write this node's settings, then install and start the
+# bootstrap that runs at every boot (bootstrap.sh). Log: /var/log/cheaptable-userdata.log
+set -euxo pipefail
+exec > >(tee -a /var/log/cheaptable-userdata.log) 2>&1
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y --no-install-recommends docker.io xfsprogs jq curl ca-certificates
+snap list aws-cli >/dev/null 2>&1 || snap install aws-cli --classic
+
+# Containers survive dockerd restarts; bounded logs.
+install -d -m 0755 /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{
+  "live-restore": true,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "50m", "max-file": "3" }
+}
+JSON
+systemctl restart docker
+
+# ── Valkvork, verified against the release's SHA256SUMS ─────────────────────
+VER=${valkvork_version}
+TARBALL=valkvork-$VER-linux-${arch}.tar.gz
+URL=https://github.com/VALKV-LABS/valkvork/releases/download/v$VER
+WORK=$(mktemp -d)
+curl -fsSL --retry 5 -o "$WORK/$TARBALL" "$URL/$TARBALL"
+curl -fsSL --retry 5 -o "$WORK/SHA256SUMS" "$URL/SHA256SUMS"
+(cd "$WORK" && grep " $TARBALL\$" SHA256SUMS | sha256sum -c -)
+tar -xzf "$WORK/$TARBALL" -C "$WORK"
+for bin in valkvork valkvork-agent valkvork-controller; do
+  install -m 0755 -o root -g root "$WORK/$bin" /usr/local/bin/$bin
+done
+rm -rf "$WORK"
+/usr/local/bin/valkvork-agent --version
+
+id valkvork >/dev/null 2>&1 || useradd --system --home-dir /data/valkvork --shell /usr/sbin/nologin valkvork
+
+# ── This node ────────────────────────────────────────────────────────────────
+install -d -m 0755 /etc/cheaptable /etc/cheaptable/node
+cat > /etc/cheaptable/valkvork.env <<'ENV'
+ROLES=${roles}
+CELL=${cell_id}
+REGION=${region}
+SSM_PREFIX=${ssm_prefix}
+CONTROLLER_ENDPOINT=${controller_endpoint}
+TLS_DOMAIN=${tls_domain}
+NODE_CLASS=${node_class}
+HOST_VOLUMES=${host_volumes}
+NVME=${nvme}
+ENV
+# Read by manifests as file:/etc/cheaptable/node/az (CT_AZ): Valkvork has no
+# $${node.az}.
+printf '%s' '${az}' > /etc/cheaptable/node/az
+
+# ── Units ────────────────────────────────────────────────────────────────────
+cat > /usr/local/sbin/cheaptable-valkvork-bootstrap <<'BOOTSTRAP'
+${bootstrap}
+BOOTSTRAP
+chmod 0755 /usr/local/sbin/cheaptable-valkvork-bootstrap
+
+cat > /etc/systemd/system/cheaptable-valkvork-bootstrap.service <<'UNIT'
+[Unit]
+Description=CheapTable: mount NVMe, fetch Valkvork secrets, render configs, start Valkvork
+Wants=network-online.target
+After=network-online.target docker.service snapd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/cheaptable-valkvork-bootstrap
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/valkvork-controller.service <<'UNIT'
+[Unit]
+Description=Valkvork controller
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=valkvork
+ExecStart=/usr/local/bin/valkvork-controller --config /etc/valkvork.d/controller.toml
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+ProtectSystem=strict
+ReadWritePaths=/data/valkvork
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+cat > /etc/systemd/system/valkvork-agent.service <<'UNIT'
+[Unit]
+Description=Valkvork agent
+Wants=network-online.target
+After=network-online.target docker.service valkvork-controller.service
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/valkvork-agent --config /etc/valkvork.d/agent.toml
+Restart=always
+RestartSec=3s
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now cheaptable-valkvork-bootstrap.service

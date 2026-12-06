@@ -15,11 +15,12 @@
 6. [Table Lifecycle & Data Plane API Semantics](#6-table-lifecycle--data-plane-api-semantics)
 7. [Stateless Proxy Integration (`valkv-apg` `etcd` Mode + AWS NLB)](#7-stateless-proxy-integration-valkv-apg-etcd-mode--aws-nlb)
 8. [Multi-Tenancy, Auth & Resource Isolation](#8-multi-tenancy-auth--resource-isolation)
-9. [Backups, Snapshots & Point-in-Time Recovery (PITR)](#9-backups-snapshots--point-in-time-recovery-pitr)
+9. [Backups, Snapshots & Point-in-Time Recovery (PITR)](#9-backups-snapshots--point-in-time-recovery-pitr) *(post-MVP, M6)*
 10. [Storage Engine, WAL & Protocol Wire Formats](#10-storage-engine-wal--protocol-wire-formats)
 11. [Non-Functional Targets & Operational Constraints](#11-non-functional-targets--operational-constraints)
 12. [Implementation Workspace & Crate Layout](#12-implementation-workspace--crate-layout)
 13. [Milestones & Build Plan](#13-milestones--build-plan)
+14. [Deployment on AWS (Valkvork)](#14-deployment-on-aws-valkvork)
 
 ---
 
@@ -66,7 +67,8 @@ flowchart TB
 * **FR-2.1 Group-Committed NVMe Durability:** Partition Nodes batch concurrent writes arriving within a configurable window (default: `1–2 ms` or `64 KB`) and execute a single `fdatasync` (`io_uring` `IORING_OP_FSYNC`) to local NVMe before acknowledging the write.
 * **FR-2.2 Quorum Acknowledgment:** In HA mode, the Primary returns `200 OK` to the client **only after** its local NVMe `fdatasync` completes AND at least 1 Backup Replica in a separate AZ confirms its own NVMe `fdatasync` (2-of-3 AZ disk quorum).
 * **FR-2.3 Checksum Integrity:** Every WAL frame and SSTable block includes a `CRC32C` checksum. Any corrupted tail record detected during recovery is truncated cleanly up to the last valid checksummed `LSN`.
-* **FR-2.4 Zero-RPO Failure Survival:** HA tables guarantee zero acknowledged data loss (`RPO = 0`) across single-node crashes, single-AZ network partitions, or simultaneous multi-AZ power failures (provided at least 1 disk with the quorum write survives).
+* **FR-2.4 Zero-RPO Failure Survival:** HA tables guarantee zero acknowledged data loss (`RPO = 0`) across any single-node crash, single-NVMe loss, or single-AZ outage/partition, because every acknowledged write is on disk in at least 2 AZs.
+* **FR-2.5 Documented Exception (Correlated Multi-AZ Loss):** If the nodes holding *both* quorum copies of a write fail simultaneously **and** their instance-store NVMe does not survive (e.g., a multi-AZ power event where the affected hosts are retired/replaced rather than rebooted in place), acknowledged writes not yet flushed to S3 (at most the un-flushed tail, `<= 30s` or `32 MB` per shard) are lost. If the nodes reboot in place, the `fdatasync`ed WAL is intact and no data is lost. This exception **must** be stated in customer-facing documentation and SLAs (see §3.1); recovery from it increments `cheaptable_ha_quorum_lost_total` and emits a structured event naming the affected shards and LSN range.
 
 ### FR-3: SlateDB S3 Persistence & Background Compaction
 * **FR-3.1 Hybrid WAL-to-SlateDB Pipeline:** Once a batch achieves quorum (or local durability in Non-HA mode), the Primary applies it to its embedded `slatedb::Db` instance (configured to bypass SlateDB's native S3 WAL flushes, avoiding 50–100ms S3 PUT latency on the hot path).
@@ -116,11 +118,22 @@ Tables declare their durability topology at creation time (`durability_mode` is 
 | :--- | :--- | :--- |
 | **Nodes per Shard** | **3 nodes** across 3 distinct AZs (`1 Primary + 2 Backup Replicas`) | **1 node** in 1 AZ (`1 Owner`, `0 Replicas`) |
 | **Write Quorum** | Primary local NVMe `fdatasync` + >= 1 Backup Replica NVMe `fdatasync` | Owner local NVMe `fdatasync` (`FSYNC`, default) **or** MemTable-only (`BUFFERED`) |
-| **Data Loss on Node/NVMe Loss** | **Zero (`RPO = 0`)** for all acknowledged writes | **Possible (`RPO <= 30s` or `32 MB` un-flushed tail)** if node/NVMe dies before S3 L0 flush |
+| **Data Loss on Node/NVMe Loss** | **Zero (`RPO = 0`)** for any single node/AZ failure; un-flushed tail at risk only if both quorum nodes lose NVMe simultaneously (FR-2.5) | **Possible (`RPO <= 30s` or `32 MB` un-flushed tail)** if node/NVMe dies before S3 L0 flush |
 | **Failover RTO** | `< 5 seconds` (promote highest-LSN replica, replay local WAL tail) | `< 10 seconds` (assign replacement node, open `slatedb::Db` from last S3 `MANIFEST` only) |
 | **Read Consistency** | Strong (routed strictly to epoch-fenced Primary) | Strong while owner is alive; reverts to last S3 checkpoint upon cold node replacement |
 | **Compute & Network Cost** | 3x WAL NVMe + cross-AZ replication traffic | 1x NVMe, zero cross-AZ replication traffic |
 | **Target Workloads** | Billing, financial metadata, session state, transactional entities | Dev/staging, ephemeral caches, reproducible telemetry, batch staging tables |
+
+### 3.1 Customer-Facing Durability Guarantees
+Public docs and SLAs must state guarantees in these exact terms. A request "succeeds" only when the client receives a success response; writes with no response (timeout, connection reset) may or may not have been applied and must be retried idempotently (ETag / `If-Match`).
+
+| Mode | Acknowledged write survives | Acknowledged write may be lost |
+| :--- | :--- | :--- |
+| **HA (`HA_MULTI_AZ`)** | Any single node crash, disk loss, or full single-AZ outage. Simultaneous power loss across AZs when nodes reboot in place. | Only if the hosts holding both copies in two AZs fail at the same time **and** lose their local disks before the data reaches S3. Exposure is bounded to the last `<= 30s` / `32 MB` per shard. |
+| **Non-HA `FSYNC`** | Process crash, node reboot, power loss with reboot in place. | Node or local-disk loss (host failure, instance stop/replacement) before S3 flush: last `<= 30s` / `32 MB` per shard. |
+| **Non-HA `BUFFERED`** | Graceful restart. | Any process crash, reboot, or node loss before the background WAL sync / S3 flush. |
+
+All modes: once data is flushed to S3 (normally within `30s`), it carries S3's durability (11 nines) regardless of node failures. Note that `PREMIUM_PITR` WAL archiving and exports are asynchronous and do **not** close the FR-2.5 window.
 
 ### Non-HA Recovery & Restart Behavior
 1. **Graceful Restart / Process Crash with Intact NVMe:** When the same Partition Node restarts and re-acquires ownership (with `Epoch = E + 1`), it replays its intact local NVMe WAL (`LSN > manifest.flushed_lsn`) into `slatedb::Db`—losing **zero** locally `fdatasync`ed writes.
@@ -372,6 +385,8 @@ flowchart LR
 
 ## 9. Backups, Snapshots & Point-in-Time Recovery (PITR)
 
+> **Scope: post-MVP (M6).** The MVP (M0–M5) ships no backup, snapshot, restore or PITR API. Until M6, `backup_tier` and `pitr_retention_days` are accepted only at their defaults and stored for forward compatibility (any other value returns `400 Bad Request` / `UNIMPLEMENTED`), the `/backups/` etcd keyspace stays empty, and the `CreateBackup` / `ListBackups` / `DeleteBackup` / `Restore*` RPCs return `UNIMPLEMENTED`. Data durability in the MVP is S3's (§3.1). The design below is the M6 target and constrains MVP work only where noted (e.g. FR-3.4 WAL truncation must leave room for a pre-truncate PITR archive hook, and S3 GC must already respect SlateDB checkpoint pins).
+
 CheapTable leverages SlateDB's immutable S3 SSTables, **Checkpoints** (metadata-only manifest pins that block garbage collection), and **Zero-Copy Clones** (`Admin::create_clone`) to provide backups by default and continuous PITR as an opt-in premium capability.
 
 ### 9.1 Backup Tiers Comparison
@@ -435,13 +450,17 @@ CheapTable leverages SlateDB's immutable S3 SSTables, **Checkpoints** (metadata-
 
 ### 10.2 SlateDB Key & Value Encoding (`cheaptable-storage`)
 Because every shard has its own dedicated `slatedb::Db` instance at its own S3 prefix, keys inside SlateDB only need `(PartitionKey, RowKey)`:
-* **SlateDB Key:** `[pk_len: u16 big-endian][pk_bytes: UTF-8][rk_bytes: UTF-8]`
-  * Big-endian `u16` length prefix ensures exact lexicographical ordering by `(PartitionKey, RowKey)` and prevents prefix ambiguity when scanning `PK == X AND RK >= start AND RK < end`.
-* **SlateDB Value (MessagePack / Compact Binary):**
-  * `[format_ver: u8][flags: u8][etag: u64][created_at_ms: i64][updated_at_ms: i64][expires_at_ms: i64 (0 = none)][prop_count: u16][properties...]`
+* **SlateDB Key:** `[escape(pk_bytes)][0x00 0x01][rk_bytes]`, where `escape` replaces each `0x00` byte with `0x00 0xFF`.
+  * Byte order equals `(PartitionKey, RowKey)` tuple order *across* partitions (a `u16` length prefix was rejected: it orders partitions by length first, so `"b"` < `"aa"`). Every row of a PK shares the prefix `escape(pk) 0x00 0x01`; a PK scan is the half-open range `[escape(pk) 0x00 0x01, escape(pk) 0x00 0x02)`.
+* **Record kinds** (leading byte; integers little-endian):
+  * `0x01` **Value:** `[0x01][flags: u8][etag: u64][created_at_ms: i64][updated_at_ms: i64][expires_at_ms: i64 (0 = none)][prop_count: u16][properties...]`. Property: `[name_len: u16][name][type: u8][payload]`, names strictly ascending (canonical encoding).
+  * `0x02` **Absent:** resolved, no entity (a base expired under merges and nothing recreated it).
+  * `0x81` **Ops:** `[0x81][op_count: u32][operand...]`; operand `[flags: u8 (upsert, has_expires)][new_etag: u64][updated_at_ms: i64][expires_at_ms?: i64][set: props][remove_count: u16][names...]`.
 * **`MergeOperator` Semantics:**
-  * `Merge` writes a SlateDB merge operand `[op_ver: u8][new_etag: u64][updated_at_ms: i64][expires_at_opt][patch_props...]` (plus optional property deletions).
-  * `CheapTableMergeOperator` associates operands left-to-right: merges properties onto the base entity (or treats an operand without a base entity as `UpsertMerge` when `upsert = true`, or drops if `Merge`-only on absent key).
+  * `Merge` / `InsertOrMerge` write an Ops record with one operand.
+  * SlateDB calls the merge function both on reads and during compaction, where a missing base may still exist in a lower level. So Ops + Ops **concatenates** (never resolves without a base); Value/Absent + Ops **applies** left-to-right and yields Value or Absent. This is exactly associative.
+  * Applying an operand: a base whose TTL expired at or before the operand's `updated_at_ms` counts as absent; on an absent base a `Merge` is a no-op and an `InsertOrMerge` creates the entity; otherwise remove listed props, then set props, replace ETag/`updated_at`, and replace TTL if given.
+  * Readers resolve the final record: Value → entity, Absent → not found, Ops → operands applied to no base.
 
 ### 10.3 Internal WAL Replication Protocol (`ReplicationService` gRPC / Custom Framing)
 * `ReplicateBatch(Epoch, LSN, FrameBytes) -> Ack(Epoch, FsyncedLSN)` — pipelined bidirectional stream over mTLS TCP between Primary and each Backup Replica.
@@ -460,7 +479,7 @@ Because every shard has its own dedicated `slatedb::Db` instance at its own S3 p
 | **Hot Read Latency** | `< 3 ms` (p99) for entities in MemTable or local NVMe `FoyerCache` |
 | **Cold S3 Read Latency** | `< 35 ms` (p99) via cached Bloom filters + S3 byte-range `GET` requests |
 | **Proxy Failover Convergence** | `< 50 ms` from `etcd` commit to `valkv-apg` `fjall` + `ArcSwap` update |
-| **Failover RTO / RPO (HA)** | `RTO < 5 seconds`, `RPO = 0` (zero acknowledged data loss) |
+| **Failover RTO / RPO (HA)** | `RTO < 5 seconds`, `RPO = 0` for single-node/single-AZ failures; correlated multi-AZ NVMe loss exception per FR-2.5 |
 | **Failover RTO / RPO (Non-HA)** | `RTO < 10 seconds`, `RPO <= 30s` or `32 MB` un-flushed MemTable tail on permanent NVMe loss |
 | **Storage Economics** | ~$0.023/GB-month (S3 Standard) + flat, payload-size-agnostic write batching |
 | **Crate Versioning Policy** | Pin `slatedb` (`v0.18.x`) in `Cargo.lock`; perform rolling single-minor-step upgrades to preserve S3 SSTable/Manifest forward/backward compatibility |
@@ -481,9 +500,14 @@ cheaptable/
 │   ├── cheaptable-node/        # Partition Node daemon (primary, backup sink, non-ha owner, multiplexed HTTP/2+gRPC, WFQ, folio mTLS ChannelPool)
 │   ├── cheaptable-control/     # Leader-elected controller, etcd schema/txns, AZ placement, failover state machine
 │   └── cheaptable-compactor/   # Dedicated Spot CompactionWorker binary (SlateDB remote compaction + S3 GC)
-└── tests/
-    ├── integration/            # Local MinIO/S3 + 3-node etcd + multi-node cluster tests
-    └── chaos/                  # Fault injection (kill -9, AZ network partition, stale epoch, proxy failover)
+├── tests/
+│   ├── integration/            # Local MinIO/S3 + 3-node etcd + multi-node cluster tests
+│   └── chaos/                  # Fault injection (kill -9, AZ network partition, stale epoch, proxy failover)
+├── Dockerfile                  # One image per binary (--build-arg BIN=cheaptable-node|control|compactor)
+└── deploy/
+    ├── local/                  # docker compose: 3-node etcd + MinIO
+    ├── aws/                    # Public: Terraform (stock Ubuntu + Valkvork release) + Valkvork manifests (§14)
+    └── aws-private/            # Git-ignored: Valkv Labs' own cells (§14.2)
 ```
 
 *(Note: Edge routing, Let's Encrypt ACME, auth, and rate limiting are provided by deploying upstream [`VALKV-LABS/valkv-apg`](https://github.com/VALKV-LABS/valkv-apg) in its `APG_CONFIG_SOURCE=etcd` + primary/replica shard-aware mode per [`VALKV-LABS/valkv-apg#17`](https://github.com/VALKV-LABS/valkv-apg/issues/17).)*
@@ -501,7 +525,8 @@ cheaptable/
 | **M2** | Control Plane & Table Lifecycle | Weeks 6–7 | `etcd` schema, `cheaptable-control` leader, AZ-aware placement, `Create/DeleteTable` |
 | **M3** | Cross-AZ HA Replication & Failover | Weeks 8–11 | 2-of-3 WAL replication, `EpochClaim` fencing, `<5s` failover, chaos test suite |
 | **M4** | `valkv-apg` Proxy & Multi-Tenancy | Weeks 12–14 | Upstream `valkv-apg` `etcd` mode (#17), NLB/ACME, REST+gRPC node mux, AuthN/RBAC, WFQ |
-| **M5** | Remote Compaction, Backups/PITR & Hardening | Weeks 15–18 | Spot `CompactionWorker`, Default Snapshots + `PREMIUM_PITR`, S3 GC, NFR benchmarks |
+| **M5** | Remote Compaction, Observability & Hardening (**MVP**) | Weeks 15–18 | Spot `CompactionWorker`, S3 GC, metrics/tracing, AWS deployment via Valkvork (§14), NFR benchmarks |
+| **M6** | Backups, Snapshots & PITR (**post-MVP**) | Weeks 19–22 | `STANDARD_SNAPSHOTS` (checkpoints, zero-copy clone restore, `export_vault`), `PREMIUM_PITR` (WAL archiving, timestamp-bounded restore), optional CRR |
 
 ---
 
@@ -550,13 +575,54 @@ cheaptable/
   * Fleet Let's Encrypt certificate issuance/renewal succeeds behind AWS NLB across multiple `valkv-apg` instances without Postgres.
   * Cross-tenant isolation verified (auth bypass rejected, noisy-neighbor tenant throttled at `429` in proxy and WFQ-isolated on shared Partition Nodes without degrading tenant B p99 latency).
 
-#### M5: Remote Compaction, Backups/PITR, Observability & Production Benchmarking (Weeks 15–18)
+#### M5: Remote Compaction, Observability & Production Benchmarking — MVP (Weeks 15–18)
 * **Tasks:**
   1. Build `cheaptable-compactor` wrapping SlateDB `CompactionWorker` for Spot compute deployment, validating physical tombstone/TTL purge, L0->L1/L2 compaction, and concurrent-writer `MANIFEST` CAS + `writer_epoch`/`compactor_epoch` fencing under active write load.
-  2. Implement `STANDARD_SNAPSHOTS` (scheduled SlateDB Checkpoints, `CreateBackup`, `RestoreTableFromBackup` via `Admin::create_clone`, and `export_vault` async S3 copy) and `PREMIUM_PITR` (async compressed `pitr-wal/` S3 archiving + `RestoreTableToPointInTime` timestamp-bounded WAL replay).
-  3. Implement asynchronous S3 prefix garbage collector for `DELETING` tables (respecting active `export_vault` / clone pins).
-  4. Add Prometheus metrics (WAL `fdatasync` latency, replication quorum lag, `FoyerCache` hit rate, S3 API call counts by op, PITR WAL archive lag, per-tenant throughput/throttles), OpenTelemetry trace propagation (`proxy -> node -> replica`), and audit logs.
-  5. Run AWS Multi-AZ load tests (3 AZs, Graviton NVMe instances, VPC S3 Gateway Endpoint) validating all Section 11 NFRs.
+  2. Implement asynchronous S3 prefix garbage collector for `DELETING` tables (already honouring SlateDB checkpoint pins, so M6 clones and exports need no GC change).
+  3. Add Prometheus metrics (WAL `fdatasync` latency, replication quorum lag, `FoyerCache` hit rate, S3 API call counts by op, per-tenant throughput/throttles), OpenTelemetry trace propagation (`proxy -> node -> replica`), and audit logs.
+  4. Deploy the full stack to AWS with Valkvork (§14): container images, a 3-AZ cell (etcd, storage, edge node classes) and the workload manifests, from `deploy/aws/` (public) and the private environments.
+  5. Run AWS Multi-AZ load tests on that cell (3 AZs, Graviton NVMe instances, VPC S3 Gateway Endpoint) validating all Section 11 NFRs.
 * **Exit Criteria:**
   * Benchmark report confirms `< 5 ms` p50 / `< 12 ms` p99 HA writes, `< 3 ms` p99 hot reads, `< 35 ms` p99 cold S3 reads, `< 5 s` RTO, `0` RPO, and zero data corruption during concurrent active-writer + Spot compaction stress tests.
+  * A fresh AWS account reaches a working cell with `make -C deploy/aws apply images deploy`, and a cell is torn down with `make -C deploy/aws destroy`.
+
+#### M6: Backups, Snapshots & PITR — post-MVP (Weeks 19–22)
+* **Tasks:**
+  1. Implement `STANDARD_SNAPSHOTS`: scheduled daily SlateDB Checkpoints per shard, `CreateBackup` / `ListBackups` / `DeleteBackup`, `RestoreTableFromBackup` via `Admin::create_clone`, and the `export_vault` async `DbReader` copy job on `cheaptable-compactor` workers (optional S3 Object Lock).
+  2. Implement `PREMIUM_PITR`: pre-truncate async LZ4 `pitr-wal/` S3 archiving by the epoch-fenced Primary (resume from `last_archived_lsn + 1` on failover), 5–15 min continuous checkpoints, and `RestoreTableToPointInTime` timestamp-bounded WAL replay.
+  3. Enable `backup_tier` / `pitr_retention_days` / `pitr_crr_region` in `CreateTable` / `UpdateTable` (online tier upgrade/downgrade) and the `/backups/` etcd keyspace.
+  4. Optional cross-region DR: async S3 CRR of pinned SSTables and `pitr-wal/`.
+  5. Metrics: PITR WAL archive lag, checkpoint age, export job progress.
+* **Exit Criteria:**
   * Backup & PITR suite verifies zero-copy snapshot clone restore and 1-second-precision `RestoreTableToPointInTime` recovery across multi-shard tables.
+  * `export_vault` bundles restore after the source table is deleted; S3 GC never removes SSTables pinned by a live checkpoint.
+
+---
+
+## 14. Deployment on AWS (Valkvork)
+
+CheapTable runs on AWS under [Valkvork](https://github.com/VALKV-LABS/valkvork), the Valkv Labs workload orchestrator: one controller per cell (SQLite, no Raft) and an agent on every VM, driving Docker. OpenTofu/Terraform provisions **infrastructure only** (VPC, instances, NLB, IAM, S3, ECR, secrets in SSM); every CheapTable process is a Valkvork manifest applied with `valkvork apply`. No Terraform resource starts a CheapTable service.
+
+### 14.1 Cell Layout (one cell per environment and region)
+
+| Node class | Count | Instance (default) | Runs | Ports (VPC-internal) |
+| :--- | :--- | :--- | :--- | :--- |
+| `controller` | 1 | `t4g.small` | Valkvork controller + agent; `cheaptable-control` | `50051` (agents), `7300` (control gRPC) |
+| `etcd` | 3, one per AZ | `t4g.small` | `etcd` (`/cheaptable/v1/`) | `2379`, `2380` |
+| `storage` | 3+, round-robin over 3 AZs | `i4g.large` (instance-store NVMe → `/nvme`) | `cheaptable-node` (WAL on `/nvme`, `FoyerCache`) | `7400` (data plane), `7401` (WAL replication) |
+| `edge` | 2+, behind the NLB | `t4g.small` | `valkv-apg` (`APG_CONFIG_SOURCE=etcd`) | `443`, `80` from the NLB |
+
+* **S3:** one data bucket per cell (SlateDB prefixes `tenants/<tenant_id>/tables/<table_id>/…`), reached through a VPC S3 Gateway Endpoint; read-write only for the `storage` (and later compactor) role.
+* **Images:** `cheaptable-node`, `cheaptable-control`, `cheaptable-compactor` are built from the workspace `Dockerfile` and pushed to the cell's ECR repositories; manifests pin `vX.Y.Z` or `dev-<git sha>`, never `latest`.
+* **Secrets:** Valkvork's CA, controller certificate and tokens are generated by Terraform into SSM under `/cheaptable/<cell>/valkvork/`; each node role is denied every other SSM path.
+* **Operator access:** Session Manager only. The Valkvork admin API/UI listens on the controller's localhost and is reached by port-forward; no admin port is open to the internet.
+
+### 14.2 Two Deployment Trees
+
+| Tree | In git | Machine image | Purpose |
+| :--- | :--- | :--- | :--- |
+| `deploy/aws/` | **Yes** (public) | Stock Ubuntu 24.04; user data installs Docker and a pinned, SHA256-verified Valkvork release | Anyone can stand up a CheapTable cell: `make apply`, `make images`, `make deploy` |
+| `deploy/aws-private/` | **No** (`.gitignore`) | A private, pre-built machine image | Valkv Labs' own dev/prod cells (per-env/region roots, `stack.sh`/`deploy.sh`, Makefile); kept out of this repository |
+
+Both trees deploy the same workload manifests (`deploy/aws/workloads/templates/`); only how a node is built differs. The public tree formats instance-store NVMe for the `storage` class in user data. The private tree is a test stack: it keeps the WAL and cache on an EBS volume, so its fsync latency is not representative of §11.
+

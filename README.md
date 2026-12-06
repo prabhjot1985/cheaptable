@@ -24,7 +24,9 @@ crates/
   cheaptable-compactor/     Spot CompactionWorker binary
 tests/integration/          MinIO + etcd cluster tests
 tests/chaos/                Fault-injection suite
+Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
 deploy/local/               Local dev stack (3-node etcd + MinIO)
+deploy/aws/                 AWS: Terraform for a Valkvork cell + Valkvork workload manifests
 ```
 
 ## Getting started
@@ -37,6 +39,21 @@ cargo test --workspace
 
 # local dependencies
 docker compose -f deploy/local/docker-compose.yml up -d
+```
+
+## Deploying to AWS
+
+CheapTable runs on [Valkvork](https://github.com/VALKV-LABS/valkvork): Terraform builds the
+machines (VPC across 3 AZs, etcd / storage / edge node classes, NLB, S3, ECR), and Valkvork
+manifests run the services. See [deploy/aws/README.md](deploy/aws/README.md) and
+[docs/spec.md §14](docs/spec.md#14-deployment-on-aws-valkvork).
+
+```sh
+cd deploy/aws
+cp terraform.tfvars.example terraform.tfvars   # region, sizes, admin access
+make init plan apply                           # infrastructure (asks before applying)
+make images IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # build + push to ECR
+make deploy IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # valkvork apply, in order
 ```
 
 ## Status
@@ -53,7 +70,8 @@ for the milestone plan.
 | M2 | Control plane & table lifecycle |
 | M3 | Cross-AZ HA replication & failover |
 | M4 | `valkv-apg` proxy & multi-tenancy |
-| M5 | Remote compaction, backups/PITR, hardening |
+| M5 | Remote compaction, observability, AWS deployment, hardening (MVP) |
+| M6 | Backups, snapshots & PITR (post-MVP) |
 
 ## License
 
