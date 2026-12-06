@@ -8,9 +8,11 @@
 //! (pipelined group commit). Under sustained concurrency the writer also lingers up to
 //! `max_delay` to fill a batch; a lone writer is never delayed.
 //!
-//! Writes are 4 KiB-aligned so the same stream works with `O_DIRECT`: each flush starts
-//! at the block holding the end of the log, rewriting that block's valid prefix from
-//! memory, and pads the last block with zeros.
+//! Writes are 4 KiB-aligned so the same stream works with `O_DIRECT`. Each flush pads
+//! its last block with zeros and the next flush starts at the following block, so a
+//! write never touches a block holding acknowledged frames (as in folio's
+//! `LsmcJournal`): a torn write cannot damage data that was already acked, even on
+//! drives whose atomic write unit is smaller than 4 KiB. Recovery skips the padding.
 //!
 //! A failed write or `fdatasync` poisons the journal: the page cache state after a
 //! failed `fdatasync` is unknown, so every later request fails until the shard is
@@ -30,7 +32,7 @@ use thiserror::Error;
 use tokio::sync::oneshot;
 
 use crate::frame::{Frame, FrameFlags, FrameHeader, HEADER_LEN, TRAILER_LEN};
-use crate::io::{AlignedBuf, BLOCK, IoBackend, IoMode, SegmentFile, align_down, backend};
+use crate::io::{AlignedBuf, BLOCK, IoBackend, IoMode, SegmentFile, align_up, backend};
 use crate::recovery::{self, LiveSegment};
 use crate::segment::{
     create_prezeroed, create_sparse, segment_file_name, spare_file_name, sync_dir,
@@ -238,7 +240,6 @@ impl Wal {
             .filter(|f| f.header.lsn > flushed_lsn)
             .collect();
         let mut segments: VecDeque<LiveSegment> = scan.segments.into();
-        let mut tail = scan.tail;
         let next_lsn = log_next.max(flushed_lsn + 1);
 
         let mut w = Writer {
@@ -248,7 +249,7 @@ impl Wal {
             sealed: VecDeque::new(),
             active: None,
             staging: AlignedBuf::with_capacity(config.max_bytes * 2),
-            tail_base: 0,
+            write_base: 0,
             pending: Vec::new(),
             staged_last: None,
             next_lsn,
@@ -284,20 +285,20 @@ impl Wal {
                 w.retire(&seg.path)?;
             }
             sync_dir(dir)?;
-            tail.clear();
         }
         match segments.pop_back() {
             Some(active) => {
                 let file = w.io.open(&active.path)?;
                 let len = file.file.metadata()?.len();
-                w.tail_base = align_down(active.end);
-                w.staging.extend_from_slice(&tail);
+                // Resume at the block after the last valid frame.
+                let end = (align_up(active.end as usize) as u64).min(len);
+                w.write_base = end;
                 w.active = Some(Active {
                     start_lsn: active.start_lsn,
                     path: active.path,
                     file,
                     len,
-                    end: active.end,
+                    end,
                 });
             }
             None => w.open_segment()?,
@@ -470,10 +471,10 @@ struct Writer {
     io: Box<dyn IoBackend>,
     sealed: VecDeque<Sealed>,
     active: Option<Active>,
-    /// Bytes from `tail_base` to the active segment's logical end.
+    /// Frames staged since the last flush; written at `write_base`.
     staging: AlignedBuf,
-    /// Block-aligned file offset of `staging[0]`.
-    tail_base: u64,
+    /// Block-aligned file offset of `staging[0]`: the block after the last flush.
+    write_base: u64,
     /// Requests staged since the last flush, with their LSNs.
     pending: Vec<(oneshot::Sender<Result<Lsn, WalError>>, Lsn)>,
     staged_last: Option<Position>,
@@ -676,10 +677,10 @@ impl Writer {
         let Some(last) = self.staged_last.take() else {
             return;
         };
-        let active = self.active.as_ref().expect("active segment");
+        let active = self.active.as_mut().expect("active segment");
         let buf = self.staging.padded();
         let n = buf.len() as u64;
-        match self.io.write_sync(&active.file, self.tail_base, buf) {
+        match self.io.write_sync(&active.file, self.write_base, buf) {
             Ok(()) => {
                 *self.shared.durable.lock().unwrap() = last;
                 self.shared.flushes.fetch_add(1, Ordering::Relaxed);
@@ -687,9 +688,10 @@ impl Writer {
                 for (tx, lsn) in self.pending.drain(..) {
                     let _ = tx.send(Ok(lsn));
                 }
-                let base = align_down(active.end);
-                self.staging.consume_front((base - self.tail_base) as usize);
-                self.tail_base = base;
+                // Never write into this batch's blocks again.
+                self.write_base += n;
+                active.end = self.write_base;
+                self.staging.clear();
             }
             Err(e) => self.poison(&WalError::Io(e)),
         }
@@ -732,7 +734,7 @@ impl Writer {
         let file = self.io.open(&path)?;
         let len = file.file.metadata()?.len();
         self.staging.clear();
-        self.tail_base = 0;
+        self.write_base = 0;
         self.active = Some(Active {
             start_lsn: self.next_lsn,
             path,

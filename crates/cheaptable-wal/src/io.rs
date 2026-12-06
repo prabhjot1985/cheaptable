@@ -1,9 +1,8 @@
 //! Segment I/O backends.
 //!
 //! Every write is a whole number of 4 KiB blocks at a 4 KiB-aligned offset, from a
-//! 4 KiB-aligned buffer, so the same write stream works with `O_DIRECT`. The journal
-//! rewrites the partially filled last block of a segment on the next batch (see
-//! [`crate::journal`]).
+//! 4 KiB-aligned buffer, so the same write stream works with `O_DIRECT`. Each flush
+//! starts on a fresh block (see [`crate::journal`]).
 //!
 //! * [`StdIo`] – `pwrite` + `fdatasync` (`F_FULLFSYNC` on macOS). Portable; used for
 //!   development and as the fallback when `io_uring` is unavailable.
@@ -18,10 +17,6 @@ use std::ptr::NonNull;
 
 /// Alignment for `O_DIRECT` buffers, offsets and lengths.
 pub const BLOCK: usize = 4096;
-
-pub(crate) fn align_down(v: u64) -> u64 {
-    v & !(BLOCK as u64 - 1)
-}
 
 pub(crate) fn align_up(v: usize) -> usize {
     (v + BLOCK - 1) & !(BLOCK - 1)
@@ -318,14 +313,6 @@ impl AlignedBuf {
         }
     }
 
-    /// Drops the first `n` bytes, moving the rest to the front.
-    pub fn consume_front(&mut self, n: usize) {
-        assert!(n <= self.len);
-        // SAFETY: source and destination lie within the initialised prefix.
-        unsafe { std::ptr::copy(self.ptr.as_ptr().add(n), self.ptr.as_ptr(), self.len - n) };
-        self.len -= n;
-    }
-
     pub fn clear(&mut self) {
         self.len = 0;
     }
@@ -348,7 +335,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn aligned_buf_grows_pads_and_consumes() {
+    fn aligned_buf_grows_and_pads() {
         let mut b = AlignedBuf::with_capacity(1);
         assert_eq!(b.as_slice().as_ptr() as usize % BLOCK, 0);
         b.extend_from_slice(&[7; 5000]);
@@ -356,8 +343,7 @@ mod tests {
         let p = b.padded();
         assert_eq!(p.len(), 8192);
         assert!(p[5000..].iter().all(|&x| x == 0));
-        b.consume_front(4096);
-        assert_eq!(b.len(), 904);
+        assert_eq!(b.len(), 5000);
         assert!(b.as_slice().iter().all(|&x| x == 7));
         b.clear();
         b.extend_from_slice(&[1]);
@@ -394,8 +380,6 @@ mod tests {
 
     #[test]
     fn alignment_helpers() {
-        assert_eq!(align_down(4097), 4096);
-        assert_eq!(align_down(4096), 4096);
         assert_eq!(align_up(1), 4096);
         assert_eq!(align_up(0), 0);
     }

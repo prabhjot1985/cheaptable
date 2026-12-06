@@ -20,7 +20,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::frame::{self, Frame};
-use crate::io::align_down;
+use crate::io::align_up;
 use crate::journal::{Lsn, Position, WalError};
 use crate::segment::{list_dir, sync_dir};
 
@@ -38,9 +38,6 @@ pub(crate) struct Scan {
     pub frames: Vec<Frame>,
     /// Segments that survived, ascending; the last one is the active segment.
     pub segments: Vec<LiveSegment>,
-    /// Bytes `[align_down(end), end)` of the last segment: the partial block the next
-    /// write must rewrite.
-    pub tail: Vec<u8>,
     /// LSN the next frame must carry, if any segment survived.
     pub next_lsn: Option<Lsn>,
     /// Last valid frame.
@@ -56,7 +53,6 @@ pub(crate) fn scan_dir(dir: &Path) -> Result<Scan, WalError> {
     let mut scan = Scan {
         frames: Vec::new(),
         segments: Vec::new(),
-        tail: Vec::new(),
         next_lsn: None,
         last: None,
         torn_tail: false,
@@ -84,8 +80,10 @@ pub(crate) fn scan_dir(dir: &Path) -> Result<Scan, WalError> {
         }
         scan.frames.extend(frames);
         scan.next_lsn = Some(next);
-        scan.torn_tail = is_torn(&buf[end..], next);
-        scan.tail = buf[align_down(end as u64) as usize..end].to_vec();
+        // A torn batch starts either right after the last frame or, if that frame's
+        // batch was padded, at the next block.
+        let after_pad = align_up(end).min(buf.len());
+        scan.torn_tail = is_torn(&buf[end..], next) || is_torn(&buf[after_pad..], next);
         dirty_tail = (!buf[end..].iter().all(|&b| b == 0)).then_some(buf.len() as u64);
         scan.segments.push(LiveSegment {
             start_lsn: start,
@@ -104,22 +102,34 @@ pub(crate) fn scan_dir(dir: &Path) -> Result<Scan, WalError> {
 }
 
 /// Accepts frames from the front of `buf` while they are valid, gapless from
-/// `start_lsn`, and have epoch `>= min_epoch`. Returns them and the end offset.
+/// `start_lsn`, and have epoch `>= min_epoch`, skipping the zero padding that ends each
+/// flush. Returns them and the offset just past the last one.
 fn scan_segment(buf: &[u8], start_lsn: Lsn, min_epoch: u64) -> (Vec<Frame>, usize) {
     let mut frames = Vec::new();
     let mut off = 0;
+    let mut end = 0;
     let mut lsn = start_lsn;
     let mut epoch = min_epoch;
-    while let Ok((f, n)) = Frame::decode(&buf[off..]) {
-        if f.header.lsn != lsn || f.header.epoch < epoch {
-            break;
+    loop {
+        if let Ok((f, n)) = Frame::decode(&buf[off..]) {
+            if f.header.lsn == lsn && f.header.epoch >= epoch {
+                epoch = f.header.epoch;
+                lsn += 1;
+                off += n;
+                end = off;
+                frames.push(f);
+                continue;
+            }
         }
-        epoch = f.header.epoch;
-        lsn += 1;
-        off += n;
-        frames.push(f);
+        // Flush padding: zeros up to the next block, where the next flush began.
+        let next_block = align_up(off).min(buf.len());
+        if next_block > off && buf[off..next_block].iter().all(|&b| b == 0) {
+            off = next_block;
+            continue;
+        }
+        break;
     }
-    (frames, off)
+    (frames, end)
 }
 
 /// What follows the valid prefix is a torn write (as opposed to zeros, or stale frames

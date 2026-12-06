@@ -67,6 +67,19 @@ fn frame_len(payload: usize) -> u64 {
     (HEADER_LEN + payload + TRAILER_LEN) as u64
 }
 
+/// File offset of the frame with `lsn` in the segment at `path`.
+fn frame_offset(path: &Path, lsn: u64) -> u64 {
+    let buf = fs::read(path).unwrap();
+    (0..buf.len())
+        .find(|&o| matches!(Frame::decode(&buf[o..]), Ok((f, _)) if f.header.lsn == lsn))
+        .unwrap_or_else(|| panic!("frame {lsn} not found")) as u64
+}
+
+/// Where the flush after the one holding frame `lsn` starts: the next 4 KiB block.
+fn next_flush_offset(path: &Path, lsn: u64, payload: usize) -> u64 {
+    (frame_offset(path, lsn) + frame_len(payload)).next_multiple_of(4096)
+}
+
 async fn append_n(wal: &Wal, epoch: u64, range: std::ops::RangeInclusive<u64>, len: usize) {
     for lsn in range {
         let got = wal
@@ -110,6 +123,26 @@ async fn append_then_recover() {
         11
     );
     wal.close().await.unwrap();
+}
+
+/// A flush never writes into a block that holds earlier, acknowledged frames: each
+/// one starts on the next 4 KiB block, so a torn write can only hurt unacked data.
+#[tokio::test]
+async fn each_flush_starts_on_a_fresh_block() {
+    let d = tempfile::tempdir().unwrap();
+    let (wal, _) = Wal::open(d.path(), cfg(), 0).await.unwrap();
+    append_n(&wal, 1, 1..=3, 10).await;
+    wal.close().await.unwrap();
+    let (_, path) = segments(d.path()).pop().unwrap();
+    for lsn in 1..=3 {
+        assert_eq!(frame_offset(&path, lsn), (lsn - 1) * 4096);
+    }
+    let (wal, rec) = Wal::open(d.path(), cfg(), 0).await.unwrap();
+    assert_eq!(lsns(&rec.frames), vec![1, 2, 3]);
+    // After restart, writing resumes on the next block too.
+    append_n(&wal, 1, 4..=4, 10).await;
+    wal.close().await.unwrap();
+    assert_eq!(frame_offset(&path, 4), 3 * 4096);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -161,7 +194,7 @@ async fn concurrent_appends_are_group_committed() {
 async fn rotation_truncation_and_recycling() {
     let d = tempfile::tempdir().unwrap();
     let (wal, _) = Wal::open(d.path(), cfg(), 0).await.unwrap();
-    // ~15 frames per 16 KiB segment.
+    // Each lone append is its own flush and takes a 4 KiB block: 4 per segment.
     append_n(&wal, 1, 1..=100, 1000).await;
     assert!(wal.stats().rotations >= 5);
     let before = segments(d.path()).len();
@@ -245,7 +278,7 @@ async fn torn_tail_is_cut_and_log_continues() {
     // Corrupt the payload of frame 10.
     let (_, path) = segments(d.path()).pop().unwrap();
     let f = OpenOptions::new().write(true).open(&path).unwrap();
-    f.write_all_at(b"X", 9 * frame_len(100) + HEADER_LEN as u64 + 5)
+    f.write_all_at(b"X", frame_offset(&path, 10) + HEADER_LEN as u64 + 5)
         .unwrap();
 
     let (wal, rec) = Wal::open(d.path(), cfg(), 0).await.unwrap();
@@ -281,7 +314,8 @@ async fn orphaned_frames_from_torn_batch_never_resurrect() {
     Frame::new(FrameFlags::default(), 1, 7, 0, payload(7, 100)).encode(&mut torn);
     torn[HEADER_LEN + 1] ^= 0xFF; // frame 6 never fully reached disk
     let f = OpenOptions::new().write(true).open(&path).unwrap();
-    f.write_all_at(&torn, 5 * frame_len(100)).unwrap();
+    f.write_all_at(&torn, next_flush_offset(&path, 5, 100))
+        .unwrap();
 
     let (wal, rec) = Wal::open(d.path(), cfg(), 0).await.unwrap();
     assert!(rec.torn_tail);
@@ -303,10 +337,10 @@ async fn segments_after_a_gap_are_discarded() {
     let segs = segments(d.path());
     assert!(segs.len() >= 3);
     // Wipe the second segment's last frame: it and everything after was never acked.
-    let (s1, p1) = &segs[1];
+    let (_, p1) = &segs[1];
     let (s2, _) = &segs[2];
     let last_in_s1 = s2 - 1;
-    let off = (last_in_s1 - s1) * frame_len(1000);
+    let off = frame_offset(p1, last_in_s1);
     let f = OpenOptions::new().write(true).open(p1).unwrap();
     f.write_all_at(&[0u8; 64], off).unwrap();
 
