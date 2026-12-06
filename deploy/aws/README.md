@@ -76,6 +76,3 @@ can be overridden for one run from the shell.
 - **etcd membership is static.** Members are named by private IP. A replaced etcd node
   needs `etcdctl member remove`/`member add` before `make deploy SVC=etcd`.
 - **Plain HTTP inside the cell** for etcd and the CheapTable ports until mTLS (M4).
-
-Valkv Labs' own cells use a private machine image instead of stock Ubuntu; those
-environments are kept outside this repository. The manifests are the same.

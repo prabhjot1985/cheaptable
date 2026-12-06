@@ -10,5 +10,4 @@ spec.md
 docs/spec.md
 docs/build-plan.md
 CLAUDE.local.md
-# Private environments (docs/spec.md §14.2)
 /deploy/aws-private/

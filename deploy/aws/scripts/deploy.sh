@@ -25,8 +25,8 @@
 #   IMAGE_TAG sets CHEAPTABLE_TAG; vX.Y.Z or dev-<git sha>
 #   VALKVORK  the valkvork CLI (default: on PATH, else ../../../valkvork/target/*/valkvork)
 #
-# Private environments reuse this script with their own
-# TF_DIR and VALUES; the templates are shared.
+# Another Terraform root with the same `deploy` output can reuse this script
+# with its own TF_DIR and VALUES.
 
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -42,7 +42,7 @@ BINARIES="cheaptable-node cheaptable-control cheaptable-compactor"
 
 die() { echo "error: $*" >&2; exit 1; }
 command="${1:-}"; shift || true
-[[ -n "$command" ]] || { sed -n '/^# Usage:/,/^# The private/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
+[[ -n "$command" ]] || { sed -n '/^# Usage:/,/^# with its own TF_DIR/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ -f "$VALUES" ]] || die "no $VALUES"
 
 # ── Values ───────────────────────────────────────────────────────────────────
@@ -242,7 +242,7 @@ cmd_roll() {
       sleep 10
     done
   fi
-  # REPLACE_ADDR and TF_APPLY_ARGS let another root (the private environments) name its own.
+  # REPLACE_ADDR and TF_APPLY_ARGS let another Terraform root name its own.
   # shellcheck disable=SC2086
   "$TF" -chdir="$TF_DIR" apply -replace="${REPLACE_ADDR:-aws_instance.node[\"$node\"]}" ${TF_APPLY_ARGS:-}
   echo "==> $node replaced; once it shows HEALTHY in \`make status\`: valkvork node remove $id"
