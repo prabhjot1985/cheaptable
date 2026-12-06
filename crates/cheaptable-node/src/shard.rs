@@ -1,0 +1,423 @@
+//! One hosted shard in Non-HA owner mode (spec §3.1, §10.1, FR-3).
+//!
+//! # Write pipeline
+//! 1. Take the PartitionKey's lock (striped). It is held until step 5, so a
+//!    read-check-write on one entity is serialized with every other write to its
+//!    partition, in WAL order.
+//! 2. Read the current entities and [plan](crate::ops::plan) the mutations
+//!    (Insert/If-Match/size checks). An EGT is planned as a whole: any failure
+//!    aborts it before anything is logged.
+//! 3. Under the shard's sequencer lock: assign the next LSN, build the CTWL frame,
+//!    and queue it on the WAL ([`Wal::submit_raw`]). LSN order = WAL order.
+//! 4. `FSYNC`: wait for the frame's `fdatasync`. `BUFFERED`: don't; a background
+//!    task watches the sync and fails the shard if it errors.
+//! 5. Apply the frame to SlateDB as one `WriteBatch`, in LSN order (each write waits
+//!    for its predecessor's apply), then acknowledge.
+//!
+//! In `FSYNC` mode nothing becomes visible to readers before it is durable on NVMe.
+//! A WAL or apply failure leaves a hole in the LSN sequence, so it *fails* the
+//! shard: every later request gets `Unavailable` until the shard is reopened,
+//! which recovers from disk (M1: restart the node).
+//!
+//! # Recovery
+//! [`Shard::open`] opens SlateDB (its applied position is the last LSN in S3), opens
+//! the WAL from there, and replays every frame above it. With an intact NVMe
+//! nothing acknowledged is lost; with a wiped one, the shard restarts from S3
+//! and loses at most the un-flushed tail (spec §3.1).
+//!
+//! # WAL truncation
+//! [`Shard::maintain`] truncates the WAL up to the LSN durable in S3 and parks the
+//! shard when idle.
+
+use std::ops::Bound;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::{Bytes, BytesMut};
+use cheaptable_core::entity::{EgtOpRef, MAX_EGT_BYTES, validate_egt};
+use cheaptable_core::shard::{ShardRange, partition_hash};
+use cheaptable_core::value::StoredValue;
+use cheaptable_storage::{
+    Mutation, Page, Position, ShardState, ShardStore, decode_batch, encode_batch,
+};
+use cheaptable_wal::{Frame, FrameFlags, Wal, WalConfig};
+use tokio::sync::{OwnedMutexGuard, watch};
+
+use crate::config::WalSync;
+use crate::error::{NodeError, Result};
+use crate::ops::{OpError, WriteOp, plan, validate};
+
+const PK_LOCK_STRIPES: usize = 256;
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64)
+}
+
+/// Everything needed to open one shard.
+pub struct ShardSpec {
+    pub tenant_id: String,
+    pub table_id: String,
+    pub range: ShardRange,
+    pub epoch: u64,
+    pub sync: WalSync,
+    pub default_ttl_ms: u64,
+    pub wal_dir: PathBuf,
+    pub wal_config: WalConfig,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Applied {
+    lsn: u64,
+    failed: Option<Arc<str>>,
+}
+
+/// What recovery did, for logs and tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryInfo {
+    /// Last LSN found in S3.
+    pub s3_lsn: u64,
+    /// Frames replayed from the WAL.
+    pub replayed: usize,
+    /// The WAL ended in a torn frame that was cut off.
+    pub torn_tail: bool,
+}
+
+pub struct Shard {
+    pub tenant_id: String,
+    pub table_id: String,
+    pub range: ShardRange,
+    pub epoch: u64,
+    pub sync: WalSync,
+    default_ttl_ms: u64,
+    wal: Wal,
+    store: ShardStore,
+    /// Next LSN to assign; held only while building + queueing a frame.
+    seq: Mutex<Sequencer>,
+    applied: watch::Sender<Applied>,
+    pk_locks: Vec<Arc<tokio::sync::Mutex<()>>>,
+    etag_clock: AtomicU64,
+    truncated_lsn: AtomicU64,
+    pub recovery: RecoveryInfo,
+}
+
+struct Sequencer {
+    next_lsn: u64,
+    last_ts: u64,
+}
+
+impl Shard {
+    /// Opens the shard and recovers it: S3 state, then WAL replay.
+    pub async fn open(spec: ShardSpec, store: ShardStore) -> Result<Arc<Shard>> {
+        let s3 = store.open().await?;
+        if s3.epoch > spec.epoch {
+            return Err(NodeError::StaleEpoch { current: s3.epoch });
+        }
+        let (wal, rec) = Wal::open(&spec.wal_dir, spec.wal_config.clone(), s3.lsn).await?;
+        if rec.last.epoch > spec.epoch {
+            let _ = wal.close().await;
+            return Err(NodeError::StaleEpoch {
+                current: rec.last.epoch,
+            });
+        }
+        // Reject any frame from an older epoch from now on (FR-4.2).
+        wal.fence(spec.epoch).await?;
+        let replayed = rec.frames.len();
+        for f in &rec.frames {
+            let muts = decode_batch(&f.payload)?;
+            let pos = Position {
+                epoch: f.header.epoch,
+                lsn: f.header.lsn,
+            };
+            store.apply(pos, &muts).await?;
+        }
+        let applied = store.applied_position().await?;
+        if applied.lsn + 1 != rec.next_lsn {
+            return Err(NodeError::Unavailable(format!(
+                "recovery mismatch: applied LSN {} but WAL continues at {}",
+                applied.lsn, rec.next_lsn
+            )));
+        }
+        let recovery = RecoveryInfo {
+            s3_lsn: s3.lsn,
+            replayed,
+            torn_tail: rec.torn_tail,
+        };
+        tracing::info!(
+            table = %spec.table_id, shard = spec.range.shard_id, epoch = spec.epoch,
+            ?recovery, next_lsn = rec.next_lsn, wal = wal.backend(), "shard recovered"
+        );
+        Ok(Arc::new(Shard {
+            tenant_id: spec.tenant_id,
+            table_id: spec.table_id,
+            range: spec.range,
+            epoch: spec.epoch,
+            sync: spec.sync,
+            default_ttl_ms: spec.default_ttl_ms,
+            wal,
+            store,
+            seq: Mutex::new(Sequencer {
+                next_lsn: rec.next_lsn,
+                last_ts: 0,
+            }),
+            applied: watch::Sender::new(Applied {
+                lsn: applied.lsn,
+                failed: None,
+            }),
+            pk_locks: (0..PK_LOCK_STRIPES)
+                .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+                .collect(),
+            etag_clock: AtomicU64::new(now_us()),
+            truncated_lsn: AtomicU64::new(s3.lsn),
+            recovery,
+        }))
+    }
+
+    pub fn shard_id(&self) -> u32 {
+        self.range.shard_id
+    }
+
+    /// Whether `pk` hashes into this shard's range.
+    pub fn owns(&self, pk: &str) -> bool {
+        self.range.contains(partition_hash(pk))
+    }
+
+    /// Last LSN applied to the MemTable (and acknowledged, in `FSYNC` mode durable).
+    pub fn applied_lsn(&self) -> u64 {
+        self.applied.borrow().lsn
+    }
+
+    pub fn store(&self) -> &ShardStore {
+        &self.store
+    }
+
+    fn check_healthy(&self) -> Result<()> {
+        match &self.applied.borrow().failed {
+            Some(why) => Err(NodeError::Unavailable(why.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    /// Marks the shard failed and wakes every waiter.
+    fn fail(&self, why: impl std::fmt::Display) -> NodeError {
+        let why: Arc<str> = why.to_string().into();
+        self.applied.send_if_modified(|a| {
+            if a.failed.is_none() {
+                tracing::error!(table = %self.table_id, shard = self.shard_id(), %why, "shard failed");
+                a.failed = Some(Arc::clone(&why));
+                true
+            } else {
+                false
+            }
+        });
+        NodeError::Unavailable(why.to_string())
+    }
+
+    async fn lock_pk(&self, pk: &str) -> OwnedMutexGuard<()> {
+        let i = (partition_hash(pk) as usize) % PK_LOCK_STRIPES;
+        Arc::clone(&self.pk_locks[i]).lock_owned().await
+    }
+
+    /// A fresh ETag: unique per shard, increasing, and greater than `current`.
+    fn next_etag(&self, current: Option<u64>) -> u64 {
+        let floor = now_us().max(current.map_or(0, |c| c.saturating_add(1)));
+        let mut prev = self.etag_clock.load(Ordering::Relaxed);
+        loop {
+            let next = floor.max(prev + 1);
+            match self.etag_clock.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return next,
+                Err(p) => prev = p,
+            }
+        }
+    }
+
+    /// Executes writes: a single point operation (`egt == false`, one op) or an
+    /// Entity Group Transaction. Returns each op's new ETag (`None` for deletes).
+    ///
+    /// Not cancel-safe once the frame is queued; callers run it in its own task.
+    pub async fn write(self: &Arc<Self>, ops: Vec<WriteOp>, egt: bool) -> Result<Vec<Option<u64>>> {
+        self.check_healthy()?;
+        let Some(first) = ops.first() else {
+            return Err(OpError::Invalid("no operations".into()).into());
+        };
+        let batch_err = |index: usize, source: OpError| {
+            if egt {
+                NodeError::Batch { index, source }
+            } else {
+                NodeError::Op(source)
+            }
+        };
+        if egt {
+            let refs: Vec<_> = ops
+                .iter()
+                .map(|o| EgtOpRef {
+                    partition_key: &o.pk,
+                    row_key: &o.rk,
+                    encoded_bytes: 0,
+                })
+                .collect();
+            validate_egt(&refs).map_err(|e| OpError::Invalid(e.to_string()))?;
+        } else if ops.len() != 1 {
+            return Err(OpError::Invalid("expected one operation".into()).into());
+        }
+        for (i, o) in ops.iter().enumerate() {
+            validate(o).map_err(|e| batch_err(i, e))?;
+        }
+        let pk = first.pk.clone();
+        if !self.owns(&pk) {
+            return Err(NodeError::WrongShard {
+                shard_id: self.shard_id(),
+            });
+        }
+
+        let _pk_guard = self.lock_pk(&pk).await;
+        let now = now_ms();
+        let mut muts = Vec::with_capacity(ops.len());
+        let mut etags = Vec::with_capacity(ops.len());
+        for (i, op) in ops.into_iter().enumerate() {
+            let cur = self.store.get(&op.pk, &op.rk, now).await?;
+            let etag = self.next_etag(cur.as_ref().map(|v| v.etag));
+            let p = plan(op, cur.as_ref(), etag, now, self.default_ttl_ms)
+                .map_err(|e| batch_err(i, e))?;
+            muts.push(p.mutation);
+            etags.push(p.etag);
+        }
+        let flags = if egt {
+            FrameFlags(FrameFlags::EGT_ATOMIC_BATCH)
+        } else {
+            FrameFlags::default()
+        };
+        self.commit(muts, flags).await?;
+        Ok(etags)
+    }
+
+    /// Logs one frame and applies it (steps 3–5 of the pipeline).
+    async fn commit(self: &Arc<Self>, muts: Vec<Mutation>, flags: FrameFlags) -> Result<u64> {
+        let payload = Bytes::from(encode_batch(&muts).map_err(NodeError::Storage)?);
+        if payload.len() > MAX_EGT_BYTES + 64 * 1024 {
+            return Err(OpError::Invalid("batch payload exceeds 4 MB".into()).into());
+        }
+        let (lsn, ack) = {
+            let mut seq = self.seq.lock().expect("sequencer poisoned");
+            self.check_healthy()?;
+            let lsn = seq.next_lsn;
+            let ts = (now_ms() as u64).max(seq.last_ts);
+            let frame = Frame::new(flags, self.epoch, lsn, ts, payload);
+            let mut buf = BytesMut::with_capacity(frame.encoded_len());
+            frame.encode(&mut buf);
+            let ack = self
+                .wal
+                .submit_raw(self.epoch, lsn, buf.freeze())
+                .map_err(|e| self.fail(format!("WAL submit failed: {e}")))?;
+            seq.next_lsn += 1;
+            seq.last_ts = ts;
+            (lsn, ack)
+        };
+        match self.sync {
+            WalSync::Fsync => {
+                if let Err(e) = ack.wait().await {
+                    return Err(self.fail(format!("WAL append of LSN {lsn} failed: {e}")));
+                }
+            }
+            WalSync::Buffered => {
+                let me = Arc::clone(self);
+                tokio::spawn(async move {
+                    if let Err(e) = ack.wait().await {
+                        me.fail(format!("background WAL sync of LSN {lsn} failed: {e}"));
+                    }
+                });
+            }
+        }
+        self.apply_in_order(lsn, &muts).await?;
+        Ok(lsn)
+    }
+
+    async fn apply_in_order(&self, lsn: u64, muts: &[Mutation]) -> Result<()> {
+        let mut rx = self.applied.subscribe();
+        let state = rx
+            .wait_for(|a| a.failed.is_some() || a.lsn + 1 >= lsn)
+            .await
+            .map_err(|_| NodeError::Unavailable("shard closed".into()))?
+            .clone();
+        if let Some(why) = state.failed {
+            return Err(NodeError::Unavailable(why.to_string()));
+        }
+        let pos = Position {
+            epoch: self.epoch,
+            lsn,
+        };
+        if let Err(e) = self.store.apply(pos, muts).await {
+            return Err(self.fail(format!("apply of LSN {lsn} failed: {e}")));
+        }
+        self.applied.send_modify(|a| a.lsn = lsn);
+        Ok(())
+    }
+
+    /// Point read with lazy TTL.
+    pub async fn get(&self, pk: &str, rk: &str) -> Result<Option<StoredValue>> {
+        self.check_healthy()?;
+        Ok(self.store.get(pk, rk, now_ms()).await?)
+    }
+
+    /// RowKey range `[start, end)` within one partition, starting at `start`.
+    pub async fn query(
+        &self,
+        pk: &str,
+        start: Bound<&str>,
+        end: Bound<&str>,
+        limit: usize,
+    ) -> Result<Page> {
+        self.check_healthy()?;
+        Ok(self.store.query(pk, start, end, limit, now_ms()).await?)
+    }
+
+    /// Periodic housekeeping: truncate the WAL up to what is durable in S3, then
+    /// park the shard if idle. Returns the WAL truncation point.
+    pub async fn maintain(&self) -> Result<u64> {
+        // Read the applied LSN *before* the state: if the store is parked now, every
+        // apply that finished before this read went into a Db that has since been
+        // closed, i.e. flushed to S3.
+        let applied = self.applied_lsn();
+        let flushed = match self.store.flushed_position_if_open().await? {
+            Some(p) => p.lsn,
+            None if self.store.state().await == ShardState::Parked => applied,
+            None => 0,
+        };
+        if flushed > self.truncated_lsn.load(Ordering::Acquire) {
+            self.wal.truncate(flushed).await?;
+            self.truncated_lsn.store(flushed, Ordering::Release);
+        }
+        self.store.maybe_park().await?;
+        Ok(flushed)
+    }
+
+    /// Flushes the MemTable to S3 now (tests, graceful shutdown).
+    pub async fn flush(&self) -> Result<u64> {
+        Ok(self.store.flush().await?.lsn)
+    }
+
+    /// Graceful close: flush to S3, truncate the WAL, stop the journal.
+    pub async fn close(&self) -> Result<()> {
+        let applied = self.applied_lsn();
+        self.store.close().await?;
+        if self.applied.borrow().failed.is_none() {
+            self.wal.truncate(applied).await?;
+        }
+        self.wal.clone().close().await?;
+        Ok(())
+    }
+}

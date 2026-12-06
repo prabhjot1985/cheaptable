@@ -1,5 +1,6 @@
 //! Cold-path storage engine wrapper (spec FR-3, §10.2).
 //!
+//! * [`batch`] – WAL frame payload codec: one batch of [`Mutation`]s per frame
 //! * [`store`] – [`ShardStore`]: per-shard `slatedb::Db` lifecycle (SlateDB WAL off,
 //!   FR-3.1), WAL-ordered batch apply, lazy TTL reads, range queries, idle parking
 //! * [`merge`] – `CheapTableMergeOperator` wiring for SlateDB
@@ -7,11 +8,13 @@
 //!
 //! TODO(M3): `EpochClaim` MANIFEST fencing on open (FR-3.3, FR-4.3).
 
+pub mod batch;
 pub mod cache;
 mod error;
 pub mod merge;
 pub mod store;
 
+pub use batch::{decode_batch, encode_batch};
 pub use cache::{CacheConfig, DiskCacheConfig, S3Config, build_db_cache, s3_object_store};
 pub use error::{Result, StorageError};
 pub use merge::CheapTableMergeOperator;

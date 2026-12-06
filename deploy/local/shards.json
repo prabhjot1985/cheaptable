@@ -1,0 +1,11 @@
+{
+  "tables": [
+    {
+      "tenant_id": "dev",
+      "table_id": "demo",
+      "shard_count": 4,
+      "wal_sync": "fsync",
+      "default_ttl_sec": 0
+    }
+  ]
+}

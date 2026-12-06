@@ -452,6 +452,36 @@ async fn backup_sink_appends_raw_frames() {
 }
 
 #[tokio::test]
+async fn submit_raw_preserves_submission_order() {
+    let d = tempfile::tempdir().unwrap();
+    let (wal, rec) = Wal::open(d.path(), cfg(), 0).await.unwrap();
+    assert_eq!(rec.next_lsn, 1);
+    // Queue many frames back to back without awaiting: each is enqueued before
+    // `submit_raw` returns, so LSN order is preserved and they group-commit.
+    let acks: Vec<_> = (1..=50)
+        .map(|lsn| {
+            wal.submit_raw(1, lsn, encoded(1, lsn, &format!("f{lsn}")))
+                .unwrap()
+        })
+        .collect();
+    for (i, ack) in acks.into_iter().enumerate() {
+        assert_eq!(ack.wait().await.unwrap(), i as u64 + 1);
+    }
+    assert!(wal.stats().flushes < 50, "frames should share fsyncs");
+    // A gap is still rejected through the ack.
+    assert!(matches!(
+        wal.submit_raw(1, 52, encoded(1, 52, "x"))
+            .unwrap()
+            .wait()
+            .await,
+        Err(WalError::LsnGap { .. })
+    ));
+    wal.close().await.unwrap();
+    let (_, rec) = Wal::open(d.path(), cfg(), 0).await.unwrap();
+    assert_eq!(lsns(&rec.frames), (1..=50).collect::<Vec<_>>());
+}
+
+#[tokio::test]
 async fn oversized_frame_is_rejected() {
     let d = tempfile::tempdir().unwrap();
     let (wal, _) = Wal::open(d.path(), cfg(), 0).await.unwrap();

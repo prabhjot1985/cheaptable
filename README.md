@@ -22,7 +22,7 @@ crates/
   cheaptable-node/          Partition Node daemon (Primary / Backup sink / Non-HA owner)
   cheaptable-control/       etcd schema, AZ-aware placement, table sagas, failover
   cheaptable-compactor/     Spot CompactionWorker binary
-tests/integration/          LocalStack S3 + etcd cluster tests
+tests/integration/          Multi-node cluster tests (M2+); node tests live in crates/cheaptable-node/tests
 tests/chaos/                Fault-injection suite
 Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
 deploy/local/               Local dev stack (3-node etcd + LocalStack S3)
@@ -39,7 +39,15 @@ cargo test --workspace
 
 # local dependencies
 docker compose -f deploy/local/docker-compose.yml up -d
+
+# single node against LocalStack S3, static shard config (M1)
+AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
+  cargo run -p cheaptable-node -- --node-id n1 --az local-a --listen 127.0.0.1:7400 \
+    --shards-config deploy/local/shards.json --wal-dir ./data/wal \
+    --s3-bucket cheaptable --s3-region us-east-1 --s3-endpoint http://127.0.0.1:4566
 ```
+
+`--object-store-dir <dir>` replaces S3 with a local directory (no Docker needed).
 
 ## Deploying to AWS
 
@@ -60,11 +68,14 @@ make deploy IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # valkvork apply, in o
 
 **M0 (Foundation & Wire Contracts)** is done: protobuf contracts, order-preserving key codec,
 xxh3 contiguous shard ranges, CTWL frame codec, etcd key layout, placement scoring.
-**M1** is in progress: the `cheaptable-wal` shard journal is done (group commit, `io_uring` +
-`O_DIRECT` with a portable fallback, ring-buffer segments, crash recovery, epoch fencing), and
-so is `cheaptable-storage` (per-shard SlateDB with its WAL off, WAL-ordered batch apply, merge
-operator, lazy TTL, range queries, `FoyerCache`, idle parking, cold S3 recovery); the node data
-plane is next. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
+**M1 (Single-node Non-HA E2E)** is done: the `cheaptable-wal` shard journal (group commit,
+`io_uring` + `O_DIRECT` with a portable fallback, ring-buffer segments, crash recovery, epoch
+fencing), `cheaptable-storage` (per-shard SlateDB with its WAL off, WAL-ordered batch apply,
+merge operator, lazy TTL, range queries, `FoyerCache`, idle parking, cold S3 recovery), and the
+`cheaptable-node` data plane: the `DataPlane` gRPC service (Insert / Get / Update / Merge /
+Upsert / Delete / Query / EGT) with ETag optimistic concurrency, Non-HA `FSYNC` and `BUFFERED`
+modes, WAL replay on restart, and WAL truncation after S3 flush. Shards come from a static
+config until the control plane lands in M2. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
 for the milestone plan.
 
 | Milestone | Focus |

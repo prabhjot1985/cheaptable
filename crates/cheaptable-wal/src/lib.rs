@@ -27,4 +27,6 @@ pub mod segment;
 
 pub use frame::{Frame, FrameFlags, FrameHeader};
 pub use io::IoMode;
-pub use journal::{Journal, Lsn, Position, Recovery, Wal, WalConfig, WalError, WalStats};
+pub use journal::{
+    DurableAck, Journal, Lsn, Position, Recovery, Wal, WalConfig, WalError, WalStats,
+};

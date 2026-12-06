@@ -185,6 +185,17 @@ struct Shared {
     backend: &'static str,
 }
 
+/// Completion of a frame queued by [`Wal::submit_raw`].
+#[must_use = "dropping the ack does not cancel the write, but loses its outcome"]
+pub struct DurableAck(oneshot::Receiver<Result<Lsn, WalError>>);
+
+impl DurableAck {
+    /// Resolves once the frame is `fdatasync`ed, or with the error that rejected it.
+    pub async fn wait(self) -> Result<Lsn, WalError> {
+        self.0.await.map_err(|_| WalError::Closed)?
+    }
+}
+
 /// Handle to a shard journal. Cheap to clone; all clones share one writer.
 #[derive(Clone)]
 pub struct Wal {
@@ -377,6 +388,25 @@ impl Wal {
         })
         .await
         .map(|_| ())
+    }
+
+    /// Queues an encoded frame synchronously and returns a handle that resolves once
+    /// it is durable. Unlike [`Wal::append_raw`], the frame is in the writer's queue
+    /// when this returns, so frames submitted one after another (e.g. under the
+    /// caller's sequencing lock) are written in submission order. This lets a
+    /// Primary assign LSNs itself, build each frame once, and both journal it and
+    /// ship it to replicas without waiting for the local `fdatasync`.
+    pub fn submit_raw(&self, epoch: u64, lsn: Lsn, frame: Bytes) -> Result<DurableAck, WalError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Request::AppendRaw {
+                epoch,
+                lsn,
+                frame,
+                tx,
+            })
+            .map_err(|_| WalError::Closed)?;
+        Ok(DurableAck(rx))
     }
 
     /// Reclaims segments holding only frames `<= lsn`. Returns the highest LSN no
