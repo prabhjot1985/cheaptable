@@ -22,10 +22,10 @@ crates/
   cheaptable-node/          Partition Node daemon (Primary / Backup sink / Non-HA owner)
   cheaptable-control/       etcd schema, AZ-aware placement, table sagas, failover
   cheaptable-compactor/     Spot CompactionWorker binary
-tests/integration/          MinIO + etcd cluster tests
+tests/integration/          LocalStack S3 + etcd cluster tests
 tests/chaos/                Fault-injection suite
 Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
-deploy/local/               Local dev stack (3-node etcd + MinIO)
+deploy/local/               Local dev stack (3-node etcd + LocalStack S3)
 deploy/aws/                 AWS: Terraform for a Valkvork cell + Valkvork workload manifests
 ```
 

@@ -373,11 +373,10 @@ async fn shared_foyer_cache() {
 }
 
 /// Runs against a real S3-compatible store when `CT_TEST_S3_ENDPOINT` is set, e.g.
-/// LocalStack:
+/// LocalStack from `deploy/local` (creates the `cheaptable` bucket on start):
 ///
 /// ```sh
-/// docker run -d --rm -p 4566:4566 -e SERVICES=s3 localstack/localstack:4
-/// aws --endpoint-url http://127.0.0.1:4566 s3 mb s3://cheaptable
+/// docker compose -f deploy/local/docker-compose.yml up -d localstack
 /// CT_TEST_S3_ENDPOINT=http://127.0.0.1:4566 CT_TEST_S3_BUCKET=cheaptable \
 ///   AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 \
 ///   cargo test -p cheaptable-storage --test shard s3_compatible

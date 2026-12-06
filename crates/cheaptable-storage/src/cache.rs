@@ -73,13 +73,13 @@ pub(crate) fn cache_id(prefix: &str) -> u64 {
     xxhash_rust::xxh3::xxh3_64(prefix.as_bytes())
 }
 
-/// S3 (or S3-compatible: MinIO, LocalStack) bucket settings. Credentials come from the
+/// S3 (or an S3 emulator such as LocalStack) bucket settings. Credentials come from the
 /// standard AWS environment / instance profile.
 #[derive(Debug, Clone, Default)]
 pub struct S3Config {
     pub bucket: String,
     pub region: Option<String>,
-    /// e.g. `http://127.0.0.1:9000` for local MinIO.
+    /// e.g. `http://127.0.0.1:4566` for LocalStack (`deploy/local`).
     pub endpoint: Option<String>,
     pub allow_http: bool,
 }
@@ -90,7 +90,7 @@ pub fn s3_object_store(config: &S3Config) -> Result<Arc<dyn ObjectStore>> {
         b = b.with_region(r);
     }
     if let Some(e) = &config.endpoint {
-        // MinIO / LocalStack need path-style addressing.
+        // Emulators such as LocalStack need path-style addressing.
         b = b.with_endpoint(e).with_virtual_hosted_style_request(false);
     }
     Ok(Arc::new(b.with_allow_http(config.allow_http).build()?))
