@@ -1,0 +1,19 @@
+[package]
+name = "cheaptable-compactor"
+description = "Spot CompactionWorker: SlateDB remote compaction, TTL purge, S3 GC, vault export"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "cheaptable-compactor"
+path = "src/main.rs"
+
+[dependencies]
+cheaptable-storage.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

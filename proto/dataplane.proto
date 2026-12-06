@@ -1,0 +1,91 @@
+syntax = "proto3";
+package cheaptable.v1;
+
+import "common.proto";
+
+service DataPlane {
+  rpc Insert(WriteEntityRequest) returns (WriteEntityResponse);
+  rpc Update(WriteEntityRequest) returns (WriteEntityResponse);
+  rpc Merge(WriteEntityRequest) returns (WriteEntityResponse);
+  rpc Upsert(WriteEntityRequest) returns (WriteEntityResponse);
+  rpc Delete(DeleteEntityRequest) returns (DeleteEntityResponse);
+  rpc GetEntity(GetEntityRequest) returns (GetEntityResponse);
+  rpc Query(QueryRequest) returns (QueryResponse);
+  rpc Batch(BatchRequest) returns (BatchResponse);
+}
+
+enum UpsertMode {
+  UPSERT_MODE_UNSPECIFIED = 0;
+  UPSERT_REPLACE = 1;
+  UPSERT_MERGE = 2;
+}
+
+message WriteEntityRequest {
+  TenantContext tenant = 1;
+  ShardRoute route = 2;
+  Entity entity = 3;
+  optional string if_match = 4;
+  UpsertMode upsert_mode = 5;
+}
+
+message WriteEntityResponse { string etag = 1; }
+
+message DeleteEntityRequest {
+  TenantContext tenant = 1;
+  ShardRoute route = 2;
+  string partition_key = 3;
+  string row_key = 4;
+  optional string if_match = 5;
+}
+
+message DeleteEntityResponse {}
+
+message GetEntityRequest {
+  TenantContext tenant = 1;
+  ShardRoute route = 2;
+  string partition_key = 3;
+  string row_key = 4;
+  repeated string select = 5;
+}
+
+message GetEntityResponse { Entity entity = 1; }
+
+message QueryRequest {
+  TenantContext tenant = 1;
+  ShardRoute route = 2;
+  string partition_key = 3;
+  optional string rk_start = 4;
+  optional string rk_end = 5;
+  uint32 limit = 6;
+  optional bytes cursor = 7;
+}
+
+message QueryResponse {
+  repeated Entity entities = 1;
+  optional bytes next_cursor = 2;
+}
+
+enum BatchOpType {
+  BATCH_OP_TYPE_UNSPECIFIED = 0;
+  BATCH_INSERT = 1;
+  BATCH_UPDATE = 2;
+  BATCH_MERGE = 3;
+  BATCH_UPSERT_REPLACE = 4;
+  BATCH_UPSERT_MERGE = 5;
+  BATCH_DELETE = 6;
+}
+
+message BatchOperation {
+  BatchOpType op = 1;
+  Entity entity = 2;
+  optional string if_match = 3;
+}
+
+// Entity Group Transaction: 1..=100 ops, same PartitionKey, <= 4 MB (spec FR-5.3).
+message BatchRequest {
+  TenantContext tenant = 1;
+  ShardRoute route = 2;
+  repeated BatchOperation operations = 3;
+}
+
+message BatchResponse { repeated string etags = 1; }

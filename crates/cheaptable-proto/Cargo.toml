@@ -1,0 +1,15 @@
+[package]
+name = "cheaptable-proto"
+description = "Generated tonic/prost bindings for CheapTable wire contracts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prost.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true

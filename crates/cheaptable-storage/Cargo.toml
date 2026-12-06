@@ -1,0 +1,16 @@
+[package]
+name = "cheaptable-storage"
+description = "Per-shard SlateDB wrapper: FoyerCache, EpochClaim fencing, TTL, idle parking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cheaptable-core.workspace = true
+slatedb.workspace = true
+foyer.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

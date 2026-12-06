@@ -1,0 +1,62 @@
+syntax = "proto3";
+package cheaptable.v1;
+
+enum DurabilityMode {
+  DURABILITY_MODE_UNSPECIFIED = 0;
+  HA_MULTI_AZ = 1;
+  NON_HA_SINGLE_NODE = 2;
+}
+
+enum NonHaWalSync {
+  NON_HA_WAL_SYNC_UNSPECIFIED = 0;
+  FSYNC = 1;
+  BUFFERED = 2;
+}
+
+enum BackupTier {
+  BACKUP_TIER_UNSPECIFIED = 0;
+  STANDARD_SNAPSHOTS = 1;
+  PREMIUM_PITR = 2;
+}
+
+enum ShardRole {
+  SHARD_ROLE_UNSPECIFIED = 0;
+  PRIMARY = 1;
+  BACKUP = 2;
+  NON_HA_OWNER = 3;
+}
+
+// Injected by valkv-apg; never trusted from clients (spec §8.1).
+message TenantContext {
+  string tenant_id = 1;
+  string key_id = 2;
+  string role = 3;
+  string request_id = 4;
+}
+
+// Routing header carried on every proxy -> node RPC (spec §4.3).
+message ShardRoute {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  uint64 expected_epoch = 3;
+}
+
+message PropertyValue {
+  oneof value {
+    string string_value = 1;
+    int64 int64_value = 2;
+    double double_value = 3;
+    bool bool_value = 4;
+    bytes binary_value = 5;
+    int64 datetime_ms = 6;
+    bytes guid = 7;
+  }
+}
+
+message Entity {
+  string partition_key = 1;
+  string row_key = 2;
+  map<string, PropertyValue> properties = 3;
+  string etag = 4;
+  optional int64 expires_at_ms = 5;
+}

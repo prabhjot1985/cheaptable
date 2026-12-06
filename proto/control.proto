@@ -1,0 +1,134 @@
+syntax = "proto3";
+package cheaptable.v1;
+
+import "common.proto";
+
+// ---- A. Table management (spec §5.2.A) ----
+service Admin {
+  rpc CreateTable(CreateTableRequest) returns (TableMetadata);
+  rpc GetTable(GetTableRequest) returns (TableMetadata);
+  rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
+  rpc UpdateTable(UpdateTableRequest) returns (TableMetadata);
+  rpc DeleteTable(DeleteTableRequest) returns (DeleteTableResponse);
+}
+
+enum TableStatus {
+  TABLE_STATUS_UNSPECIFIED = 0;
+  CREATING = 1;
+  ACTIVE = 2;
+  DELETING = 3;
+  FAILED = 4;
+}
+
+message TableMetadata {
+  string tenant_id = 1;
+  string table_name = 2;
+  string table_id = 3;
+  DurabilityMode durability_mode = 4;
+  NonHaWalSync non_ha_wal_sync = 5;
+  BackupTier backup_tier = 6;
+  uint32 pitr_retention_days = 7;
+  uint32 shard_count = 8;
+  TableStatus status = 9;
+  string s3_prefix = 10;
+  uint64 default_ttl_sec = 11;
+  uint64 idle_park_after_seconds = 12;
+  map<string, string> tags = 13;
+}
+
+message CreateTableRequest {
+  TenantContext tenant = 1;
+  string table_name = 2;
+  DurabilityMode durability_mode = 3;
+  NonHaWalSync non_ha_wal_sync = 4;
+  BackupTier backup_tier = 5;
+  uint32 pitr_retention_days = 6;
+  optional string pitr_crr_region = 7;
+  uint32 shard_count = 8;
+  uint64 default_ttl_seconds = 9;
+  uint64 idle_park_after_seconds = 10;
+  bool if_not_exists = 11;
+  map<string, string> tags = 12;
+}
+
+message GetTableRequest { TenantContext tenant = 1; string table_name = 2; }
+message ListTablesRequest { TenantContext tenant = 1; string prefix = 2; string cursor = 3; uint32 limit = 4; }
+message ListTablesResponse { repeated TableMetadata tables = 1; string next_cursor = 2; }
+
+message UpdateTableRequest {
+  TenantContext tenant = 1;
+  string table_name = 2;
+  optional uint64 default_ttl_sec = 3;
+  optional uint64 idle_park_after_seconds = 4;
+  optional BackupTier backup_tier = 5;
+  optional uint32 pitr_retention_days = 6;
+  map<string, string> tags = 7;
+}
+
+message DeleteTableRequest { TenantContext tenant = 1; string table_name = 2; bool if_exists = 3; }
+message DeleteTableResponse {}
+
+// ---- C. Internal node <-> control plane (spec §5.2.C) ----
+service ControlPlaneInternal {
+  rpc RegisterNode(NodeSpec) returns (RegisterNodeResponse);
+  rpc ReportShardTelemetry(stream NodeTelemetry) returns (stream ControlDirective);
+}
+
+message NodeSpec {
+  string node_id = 1;
+  string az = 2;
+  string grpc_addr = 3;
+  string wal_addr = 4;
+  string pool = 5;
+  optional string dedicated_tenant_id = 6;
+  uint64 nvme_total_bytes = 7;
+  uint32 max_shards = 8;
+  uint32 max_primaries = 9;
+}
+
+message ShardAssignment {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  uint64 epoch = 3;
+  uint64 hash_start = 4;
+  uint64 hash_end = 5;
+  DurabilityMode ha_mode = 6;
+  string primary_node_id = 7;
+  repeated string replicas = 8;
+  string state = 9;
+  uint64 flushed_lsn = 10;
+}
+
+message RegisterNodeResponse {
+  bool accepted = 1;
+  uint32 lease_ttl_sec = 2;
+  repeated ShardAssignment assigned_shards = 3;
+}
+
+message ShardTelemetry {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  uint64 epoch = 3;
+  ShardRole role = 4;
+  uint64 durable_lsn = 5;
+  uint64 flushed_lsn = 6;
+  string state = 7;
+  uint64 disk_bytes = 8;
+  uint64 memtable_bytes = 9;
+}
+
+message NodeTelemetry {
+  string node_id = 1;
+  repeated ShardTelemetry shards = 2;
+}
+
+message ControlDirective {
+  oneof directive {
+    ShardAssignment assign_shard = 1;
+    ShardAssignment fence_shard = 2;
+    ShardAssignment promote_to_primary = 3;
+    ShardAssignment add_replica = 4;
+    ShardAssignment remove_replica = 5;
+    ShardAssignment unassign_shard = 6;
+  }
+}

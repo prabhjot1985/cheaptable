@@ -1,0 +1,31 @@
+syntax = "proto3";
+package cheaptable.v1;
+
+// Primary <-> Backup WAL replication (spec §10.3).
+service Replication {
+  rpc ReplicateBatch(stream ReplicateFrame) returns (stream ReplicateAck);
+  rpc TruncateWal(TruncateWalRequest) returns (TruncateWalResponse);
+  rpc FenceAndQueryTail(FenceRequest) returns (FenceResponse);
+  rpc StreamWalTail(StreamWalTailRequest) returns (stream ReplicateFrame);
+}
+
+message ReplicateFrame {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  uint64 epoch = 3;
+  uint64 lsn = 4;
+  bytes frame = 5; // raw CTWL frame bytes incl. header + CRCs
+}
+
+message ReplicateAck {
+  uint64 epoch = 1;
+  uint64 fsynced_lsn = 2;
+}
+
+message TruncateWalRequest { string table_id = 1; uint32 shard_id = 2; uint64 epoch = 3; uint64 flushed_lsn = 4; }
+message TruncateWalResponse { uint64 truncated_lsn = 1; }
+
+message FenceRequest { string table_id = 1; uint32 shard_id = 2; uint64 new_epoch = 3; }
+message FenceResponse { uint64 last_epoch = 1; uint64 last_fsynced_lsn = 2; }
+
+message StreamWalTailRequest { string table_id = 1; uint32 shard_id = 2; uint64 epoch = 3; uint64 from_lsn = 4; }

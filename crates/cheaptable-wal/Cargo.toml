@@ -1,0 +1,20 @@
+[package]
+name = "cheaptable-wal"
+description = "NVMe ring-buffer WAL with group commit (io_uring + O_DIRECT; tokio::fs fallback)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crc32c.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
