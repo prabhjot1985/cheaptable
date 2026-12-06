@@ -52,10 +52,10 @@ min_healthy_time = "60s"
 instance_metadata = true
 
 [secrets]
-# The node's availability zone. Valkvork has no ${node.az}: the public tree's
-# user data writes it to a file (CT_AZ_REF=file:/etc/cheaptable/node/az). The
-# private environments have no such file; there CT_AZ_REF is empty, the line is left
-# out, and cheaptable-node must find its zone itself (IMDS placement/availability-zone).
+# The node's availability zone. Valkvork has no ${node.az} yet
+# (VALKV-LABS/valkvork#30): user data writes it to a file
+# (CT_AZ_REF=file:/etc/cheaptable/node/az). With CT_AZ_REF empty the line is
+# left out and cheaptable-node must find its zone itself (IMDS).
 CT_AZ = "{{CT_AZ_REF}}"
 
 [env]
