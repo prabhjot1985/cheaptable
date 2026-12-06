@@ -414,9 +414,11 @@ dependencies = [
  "cheaptable-core",
  "foyer",
  "slatedb",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "xxhash-rust",
 ]
 
 [[package]]
