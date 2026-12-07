@@ -1,0 +1,37 @@
+[package]
+name = "cheaptable-portal"
+description = "Web portals: /cheaptable (tenants) and /ops (operators), with their JSON API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "cheaptable-portal"
+path = "src/main.rs"
+
+[dependencies]
+cheaptable-proto.workspace = true
+cheaptable-meta.workspace = true
+cheaptable-net.workspace = true
+etcd-client.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+futures.workspace = true
+axum.workspace = true
+tower-http = { version = "0.6", features = ["fs"] }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

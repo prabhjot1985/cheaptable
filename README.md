@@ -23,6 +23,7 @@ crates/
   cheaptable-node/          Partition Node daemon (Primary / Backup sink / Non-HA owner)
   cheaptable-control/       Leader election, AZ-aware placement, table sagas, drains (+ cheaptable-ctl CLI)
   cheaptable-compactor/     Spot CompactionWorker binary
+  cheaptable-portal/        Web portals: /cheaptable (tenants) and /ops (operators), React frontend in web/
 tests/integration/          Multi-node cluster tests against etcd; node tests live in crates/cheaptable-node/tests
 tests/chaos/                Fault-injection suite
 Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
@@ -72,6 +73,30 @@ the control plane assigns them. The multi-node integration tests need an etcd:
 docker compose -f deploy/local/docker-compose.yml up -d etcd-1 etcd-2 etcd-3
 CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integration-tests
 ```
+
+### Portals
+
+`cheaptable-portal` serves two web portals and their JSON API on one port:
+
+* **`/cheaptable/`**: for tenants. Sign in with the tenant id and a `TENANT_ADMIN` API key to
+  create and delete tables, browse and edit entities, mint and revoke API keys, and see each
+  table's shard and replica health. Tables and data go through the public edge (`valkv-apg`)
+  with the tenant's own key.
+* **`/ops/`**: for operators (`CT_PORTAL_OPS_TOKEN`). Shows etcd members and quorum, the
+  controller election, nodes (drain / undrain), every shard's health, and tenants with their
+  quotas, keys and tables.
+
+The whole stack in Docker, seeded with tenant `demo` (the seed prints its key):
+
+```sh
+make up      # etcd + LocalStack + control + 6 nodes + valkv-apg + portal, then seed
+open http://localhost:8090/cheaptable/   # tenant: demo, key: printed by `make up` / data/demo-tenant.env
+open http://localhost:8090/ops/          # token: dev-ops-token
+make down    # or `make clean` to drop volumes; `make help` for the rest
+```
+
+`make web-dev` runs the frontend with hot reload against the stack, and `make portal-dev` runs
+the portal binary natively on :8091.
 
 ## Deploying to AWS
 

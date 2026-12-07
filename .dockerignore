@@ -5,3 +5,5 @@ docs/
 **/*.rs.bk
 .env
 CLAUDE.local.md
+**/node_modules/
+crates/cheaptable-portal/web/dist/

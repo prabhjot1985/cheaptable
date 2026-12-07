@@ -3,14 +3,18 @@
 # region us-east-1.
 #
 #   docker compose up -d                      # etcd + LocalStack only (dev, tests)
-#   docker compose --profile cluster up -d    # + cheaptable-control + 6 nodes + valkv-apg
+#   docker compose --profile cluster up -d    # + cheaptable-control + 6 nodes + valkv-apg + portal
+#
+# Or from the repo root: `make up` (builds, starts, seeds a demo tenant) and `make down`.
 #
 # The cluster profile builds the images from the workspace Dockerfile. Nodes are
 # labelled across 3 simulated AZs (2 each); the controller listens on
 # 127.0.0.1:7300, nodes on 127.0.0.1:7401-7406, and the proxy (valkv-apg, etcd
 # mode, plain HTTP) on 127.0.0.1:8080, serving tenant T at T.ct.localhost.
 # Nodes and the controller advertise their compose names: clients on the host
-# go through the proxy. Drive it with cheaptable-ctl:
+# go through the proxy. The portals listen on 127.0.0.1:8090: /cheaptable/ for
+# tenants (tenant id + a TENANT_ADMIN key) and /ops/ for operators
+# (CT_PORTAL_OPS_TOKEN, default dev-ops-token). Drive it with cheaptable-ctl:
 #
 #   ctl() { cargo run -q -p cheaptable-control --bin cheaptable-ctl -- "$@"; }
 #   ctl list-nodes
@@ -121,8 +125,9 @@ services:
   # ---- the public edge: valkv-apg in etcd mode (spec §7) ----
   apg:
     profiles: [cluster]
-    # Needs etcd mode (valkv-apg#17) and percent-decoded path_segment keys.
-    image: ${APG_IMAGE:-docker.io/valkvlabs/valkv-apg:0.1.4}
+    # Needs etcd mode (valkv-apg#17, 0.1.5+). Partition keys needing percent-encoding
+    # also need the later path_segment decoding fix: set APG_IMAGE to a newer build.
+    image: ${APG_IMAGE:-docker.io/valkvlabs/valkv-apg:0.1.5}
     environment:
       APG_CONFIG_SOURCE: etcd
       APG_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
@@ -136,3 +141,20 @@ services:
     tmpfs: [/var/lib/apg:uid=10001]
     ports: ["8080:8080", "127.0.0.1:9100:9100"]
     depends_on: [etcd-1, etcd-2, etcd-3, control]
+
+  # ---- the portals: /cheaptable (tenants) and /ops (operators) ----
+  portal:
+    profiles: [cluster]
+    build: { context: ../.., dockerfile: crates/cheaptable-portal/Dockerfile }
+    image: cheaptable-portal:dev
+    environment:
+      CT_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
+      CT_CONTROL_ENDPOINT: http://control:7300
+      CT_PORTAL_EDGE_URL: http://apg:8080
+      CT_APG_BASE_DOMAIN: ct.localhost
+      # What tenants are shown (and can curl from the host).
+      CT_PORTAL_PUBLIC_ENDPOINT: "http://{tenant}.ct.localhost:8080"
+      CT_PORTAL_OPS_TOKEN: ${CT_PORTAL_OPS_TOKEN:-dev-ops-token}
+      RUST_LOG: info
+    ports: ["8090:8090"]
+    depends_on: [etcd-1, etcd-2, etcd-3, control, apg]

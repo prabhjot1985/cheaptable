@@ -6,9 +6,9 @@
 # and pushes them to the cell's ECR repositories.
 
 FROM rust:1-bookworm AS build
-# protoc for cheaptable-proto's build.rs; cmake + clang for aws-lc-sys (rustls).
+# protoc (+ the well-known types etcd-client imports) for build scripts; cmake + clang for aws-lc-sys (rustls).
 RUN apt-get update \
- && apt-get install -y --no-install-recommends protobuf-compiler cmake clang \
+ && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev cmake clang \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
