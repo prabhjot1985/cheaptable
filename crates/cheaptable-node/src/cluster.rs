@@ -15,16 +15,14 @@
 //!   A fenced shard is never reopened at the epoch it was fenced at (reopening
 //!   would fence the new owner in turn) and its WAL is dropped.
 //!
-//!   Moving the shards of a node that is cut off but alive: the route switches
-//!   first (up-to-date proxies stop sending it anything), then the controller
-//!   asks the node on its API port to stop serving and flush them
-//!   (`NodeControl.ReleaseShards`) before the new owner opens them, so nothing
-//!   it acknowledged is lost. If the controller cannot reach it either, the
-//!   handoff goes ahead and the node keeps acknowledging writes from stale
-//!   routes until SlateDB fences it (its next manifest poll after the new owner
-//!   opens); those writes are lost. HA closes that gap in M3 (backups reject
-//!   stale-epoch frames); TODO(valkvork): stop the node's instance first. Other
-//!   hardening options are listed in docs/build-plan.md.
+//!   A graceful drain works whether or not the node reaches etcd: the
+//!   controller writes the move only after the node confirmed over its API port
+//!   that it stopped serving and flushed. Only a *forced* drain (the operator
+//!   accepting loss, e.g. the node is unreachable) moves shards of a node that
+//!   may still be serving: it keeps acknowledging writes from stale routes until
+//!   SlateDB fences it (its next manifest poll after the new owner opens), and
+//!   those writes are lost. TODO(valkvork): stop the node's instance before a
+//!   forced move. Other hardening options are listed in docs/build-plan.md.
 //! * **Assignments:** a watch on `shards/` keeps every record naming this node.
 //!   The node hosts a shard when it is the primary (or Non-HA owner) and the
 //!   shard is `CREATING` or `ACTIVE`, at the record's epoch. As a backup it only
@@ -38,9 +36,11 @@
 //!   reopening and closing again. If nobody waits (the shard was handed over
 //!   without this node, or the table deleted) the WAL is dropped instead:
 //!   reopening could fence the new owner.
-//! * **Released by the controller:** a node cut off from etcd may be asked on its
-//!   API port to release shards (`NodeControl.ReleaseShards`, see
-//!   [`crate::node_control`]); those are never reopened below the new epoch.
+//! * **Released for a drain:** a graceful drain first asks the node on its API
+//!   port to stop serving and flush shards (`NodeControl.ReleaseShards`, see
+//!   [`crate::node_control`]), then commits the move. A released shard is not
+//!   reopened below the new epoch, unless a read of etcd begun after the
+//!   release's hold still assigns it here (the move was never committed).
 //! * **Reports:** `reports/<node_id>/<table_id>/<shard_id>` under the node's
 //!   lease, so they vanish if the node dies. The controller's `CreateTable` saga
 //!   waits for them.
@@ -122,6 +122,8 @@ struct Shared {
     synced: AtomicU64,
     /// Makes the watch task take a new snapshot.
     resync: Notify,
+    /// When the latest `shards/` snapshot was requested.
+    snapshot_at: Mutex<Option<Instant>>,
     wake: Notify,
 }
 
@@ -158,6 +160,7 @@ impl ClusterAgent {
             want_sync: AtomicU64::new(0),
             synced: AtomicU64::new(0),
             resync: Notify::new(),
+            snapshot_at: Mutex::new(None),
             wake: Notify::new(),
         });
         let lease = shared.register().await?;
@@ -341,6 +344,7 @@ async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
     loop {
         let run = async {
             let generation = s.want_sync.load(Ordering::Acquire);
+            let started = Instant::now();
             let snap = s.meta.snapshot(&prefix).await?;
             let mut map = HashMap::new();
             for kv in &snap.kvs {
@@ -353,6 +357,7 @@ async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
                 }
             }
             *s.assignments.lock().unwrap() = Some(map);
+            *s.snapshot_at.lock().unwrap() = Some(started);
             s.synced.fetch_max(generation, Ordering::AcqRel);
             s.wake.notify_one();
             let mut w = s.meta.watch(&prefix, snap.revision + 1).await?;
@@ -630,7 +635,18 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             .release_floor(&key.0, key.1)
             .is_some_and(|f| r.epoch < f)
         {
-            continue; // the controller took it away (`NodeControl.ReleaseShards`)
+            // Released for a drain. Still assigned here after the hold, by a read
+            // of etcd that began after it: the move was never committed.
+            let read = *s.snapshot_at.lock().unwrap();
+            if read.is_some_and(|t| node.lift_release(&key.0, key.1, t)) {
+                tracing::warn!(table = %r.table_name, shard = r.shard_id,
+                    "a drain released this shard but never moved it; serving it again");
+            } else {
+                if node.release_hold_over(&key.0, key.1, Instant::now()) {
+                    s.resync.notify_one(); // a read that can tell
+                }
+                continue;
+            }
         }
         if local.fenced.contains_key(key) {
             // Assigned at the epoch another writer fenced: never open it again.

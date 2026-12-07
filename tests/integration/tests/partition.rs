@@ -9,6 +9,7 @@ use cheaptable_integration_tests::*;
 use cheaptable_meta::{NodeRecord, ShardRecord};
 use cheaptable_proto::v1 as pb;
 use pb::data_plane_client::DataPlaneClient;
+use pb::node_control_client::NodeControlClient;
 
 async fn write_rows(r: &Router<'_>, n: i64, base: i64) {
     for i in 0..n {
@@ -124,16 +125,7 @@ async fn one_shard_two_nodes(c: &mut Cluster) -> (EtcdLink, ShardRecord) {
 }
 
 async fn drain(c: &Cluster, node: &str) {
-    let res = c
-        .cluster_admin()
-        .await
-        .drain_node(pb::DrainNodeRequest {
-            node_id: node.into(),
-            timeout_sec: 30,
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let res = c.drain(node, false, 30).await;
     assert!(res.complete, "{res:?}");
 }
 
@@ -220,21 +212,37 @@ async fn drain_releases_a_cut_off_node_over_its_api() {
     c.shutdown().await;
 }
 
-/// If the cut-off node cannot be reached at all, the handoff goes ahead and
-/// SlateDB fences the old node out once the new owner opens the shard.
+/// A node that cannot be reached at all cannot confirm: a graceful drain
+/// writes nothing and says why. Forced, the shard moves and SlateDB fences the
+/// old node out once the new owner opens it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unreachable_cut_off_node_is_fenced_by_storage() {
+async fn unreachable_node_needs_a_forced_drain() {
     let Some(etcd) = etcd() else { return };
     let mut c = Cluster::new(etcd).await;
     let (link, old) = one_shard_two_nodes(&mut c).await;
     for s in c.nodes["az-a-1"].node.shards() {
         s.flush().await.unwrap();
     }
+    let route_before = c.routes("t1", "solo").await;
 
     link.cut();
     c.stop_api("az-a-1").await;
     wait_registered(&c, "az-a-1", false).await;
-    drain(&c, "az-a-1").await;
+    let res = c.drain("az-a-1", false, 3).await;
+    assert!(!res.complete, "{res:?}");
+    assert_eq!(res.remaining_shards, 1);
+    assert!(
+        res.errors.iter().any(|e| e.contains("did not release")),
+        "{:?}",
+        res.errors
+    );
+    // Nothing about the shard was written; the old node still serves it.
+    assert_eq!(c.shards(&old.table_id).await, vec![old.clone()]);
+    assert_eq!(c.routes("t1", "solo").await, route_before);
+    assert_eq!(c.nodes["az-a-1"].node.shards().len(), 1);
+
+    let res = c.drain("az-a-1", true, 30).await;
+    assert!(res.complete, "{res:?}");
     let new = c.shards(&old.table_id).await.remove(0);
     assert_eq!(new.primary_node_id, "az-b-1");
     let r = Router::new(&c, "t1", "solo");
@@ -257,5 +265,69 @@ async fn unreachable_cut_off_node_is_fenced_by_storage() {
     assert_let_go(&c, &link, "az-a-1", &old).await;
     check_rows(&r, 20, 100).await;
     drop(r);
+    c.shutdown().await;
+}
+
+/// A release whose move is never committed (the controller died in between,
+/// or the drain was cancelled) does not strand the shard: after the hold, once
+/// the node reads etcd and still finds the shard assigned to it, it serves it
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uncommitted_release_is_served_again_after_the_hold() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    let (_link, old) = one_shard_two_nodes(&mut c).await;
+    let mut nc = NodeControlClient::connect(format!("http://{}", c.nodes["az-a-1"].addr()))
+        .await
+        .unwrap();
+    let res = nc
+        .release_shards(pb::ReleaseShardsRequest {
+            node_id: "az-a-1".into(),
+            shards: vec![pb::ShardRelease {
+                table_id: old.table_id.clone(),
+                shard_id: old.shard_id,
+                new_epoch: old.epoch + 1,
+            }],
+            hold_ms: 1000,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(res.results[0].released, "{res:?}");
+    assert!(c.nodes["az-a-1"].node.shards().is_empty());
+
+    // The router retries while the shard is closed; it is served again.
+    let r = Router::new(&c, "t1", "solo");
+    check_rows(&r, 20, 0).await;
+    write_rows(&r, 20, 100).await;
+    assert_eq!(c.nodes["az-a-1"].node.shards().len(), 1);
+    assert_eq!(c.shards(&old.table_id).await, vec![old]);
+    drop(r);
+    c.shutdown().await;
+}
+
+/// Calls naming another node are refused (an address reused by another node).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn release_naming_another_node_is_refused() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    let (_link, old) = one_shard_two_nodes(&mut c).await;
+    let mut nc = NodeControlClient::connect(format!("http://{}", c.nodes["az-a-1"].addr()))
+        .await
+        .unwrap();
+    let err = nc
+        .release_shards(pb::ReleaseShardsRequest {
+            node_id: "az-b-1".into(),
+            shards: vec![pb::ShardRelease {
+                table_id: old.table_id.clone(),
+                shard_id: old.shard_id,
+                new_epoch: old.epoch + 1,
+            }],
+            hold_ms: 1000,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(c.nodes["az-a-1"].node.shards().len(), 1);
     c.shutdown().await;
 }

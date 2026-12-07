@@ -148,14 +148,7 @@ async fn six_nodes_three_azs_create_drain_delete() {
         .filter(|s| s.primary_node_id == owner || s.replicas.contains(&owner))
         .count()
         + 1;
-    let drained = ops
-        .drain_node(pb::DrainNodeRequest {
-            node_id: owner.clone(),
-            timeout_sec: 30,
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let drained = c.drain(&owner, false, 30).await;
     assert!(drained.complete, "{drained:?}");
     assert_eq!(drained.remaining_shards, 0);
     assert_eq!(drained.moved_shards as usize, held_before);
@@ -194,13 +187,22 @@ async fn six_nodes_three_azs_create_drain_delete() {
     // The drained node holds nothing, on disk or in etcd.
     let drained_node = &c.nodes[&owner];
     assert!(drained_node.node.shards().is_empty());
-    assert!(drained_node.node.local_wal_dirs().is_empty());
-    let reports = c
-        .meta
-        .snapshot(&c.meta.keys().node_reports(&owner))
-        .await
-        .unwrap();
-    assert!(reports.kvs.is_empty());
+    let (n, meta, key) = (
+        std::sync::Arc::clone(&drained_node.node),
+        c.meta.clone(),
+        c.meta.keys().node_reports(&owner),
+    );
+    wait_until(
+        "the drained node to clean up",
+        Duration::from_secs(10),
+        || {
+            let (n, meta, key) = (n.clone(), meta.clone(), key.clone());
+            async move {
+                n.local_wal_dirs().is_empty() && meta.snapshot(&key).await.unwrap().kvs.is_empty()
+            }
+        },
+    )
+    .await;
     let listed = ops
         .list_nodes(pb::ListNodesRequest::default())
         .await
@@ -394,15 +396,17 @@ async fn drain_moves_shards_off_a_dead_node() {
     let victim = before[0].primary_node_id.clone();
     c.crash_node(&victim).await;
 
-    let mut ops = c.cluster_admin().await;
-    let res = ops
-        .drain_node(pb::DrainNodeRequest {
-            node_id: victim.clone(),
-            timeout_sec: 30,
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    // Graceful: the dead node cannot confirm it flushed, so its primaries stay.
+    let res = c.drain(&victim, false, 3).await;
+    assert!(!res.complete, "{res:?}");
+    assert!(!res.errors.is_empty());
+    for (b, a) in before.iter().zip(c.shards(&t.table_id).await.iter()) {
+        if b.primary_node_id == victim {
+            assert_eq!(a, b, "a primary moved without the node's confirmation");
+        }
+    }
+    // Forced: moved; the rows survive because they were flushed.
+    let res = c.drain(&victim, true, 30).await;
     assert!(res.complete, "{res:?}");
     let after = c.shards(&t.table_id).await;
     let mut azs = BTreeMap::new();

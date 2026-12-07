@@ -147,7 +147,7 @@ impl ClusterAdmin for ControlService {
             0 => DEFAULT_DRAIN_TIMEOUT,
             s => Duration::from_secs(s as u64),
         };
-        let res = self.c.drain_node(&r.node_id, timeout).await;
+        let res = self.c.drain_node(&r.node_id, timeout, r.force).await;
         Ok(Response::new(self.or_status(res).await?))
     }
 

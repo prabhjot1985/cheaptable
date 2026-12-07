@@ -1,18 +1,23 @@
 //! `NodeControl`: calls from the control plane on the node's API port.
 //!
-//! `ReleaseShards` lets the controller take shards from a node whose etcd lease
-//! lapsed but that may still be serving (cut off from etcd only): the node stops
-//! serving them, flushes them to S3, and never reopens them below the new epoch,
-//! so the new owner starts from everything this node acknowledged.
+//! `ReleaseShards` is the first step of a graceful drain, before anything is
+//! written to etcd: the node stops serving each shard and flushes it to S3 as
+//! one step (a failed flush leaves the shard served), so the new owner starts
+//! from everything this node acknowledged. It works whether or not the node can
+//! reach etcd.
 //!
 //! TODO(M4): mTLS; until then this port is as trusted as `DataPlane`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cheaptable_proto::v1 as pb;
 use tonic::{Request, Response, Status};
 
 use crate::node::{Node, Released};
+
+/// Hold when the request names none.
+const DEFAULT_HOLD: Duration = Duration::from_secs(30);
 
 pub struct NodeControlService {
     node: Arc<Node>,
@@ -41,29 +46,33 @@ impl pb::node_control_server::NodeControl for NodeControlService {
             }
             None => return Err(Status::failed_precondition("node is not in cluster mode")),
         }
+        let hold = match req.hold_ms {
+            0 => DEFAULT_HOLD,
+            ms => Duration::from_millis(ms),
+        };
         let mut results = Vec::with_capacity(req.shards.len());
         for s in req.shards {
             let r = self
                 .node
-                .release_shard(&s.table_id, s.shard_id, s.new_epoch)
+                .release_shard(&s.table_id, s.shard_id, s.new_epoch, hold)
                 .await;
             let error = match &r {
                 Ok(Released::Flushed) => {
-                    tracing::warn!(table = %s.table_id, shard = s.shard_id, epoch = s.new_epoch,
-                        "released shard on the controller's request (flushed to S3)");
+                    tracing::info!(table = %s.table_id, shard = s.shard_id, epoch = s.new_epoch,
+                        "released shard for a drain (flushed to S3, no longer serving it)");
                     String::new()
                 }
                 Ok(Released::NotHosted) => String::new(),
                 Err(e) => {
-                    tracing::error!(table = %s.table_id, shard = s.shard_id, error = %e,
-                        "released shard on the controller's request, but its flush failed");
+                    tracing::warn!(table = %s.table_id, shard = s.shard_id, error = %e,
+                        "could not release shard (flush failed); still serving it");
                     e.to_string()
                 }
             };
             results.push(pb::ShardReleaseResult {
                 table_id: s.table_id,
                 shard_id: s.shard_id,
-                released: true,
+                released: r.is_ok(),
                 error,
             });
         }

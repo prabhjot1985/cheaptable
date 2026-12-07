@@ -113,13 +113,22 @@ message NodeStatus {
 message ListNodesRequest { string az_filter = 1; NodeState state_filter = 2; }
 message ListNodesResponse { repeated NodeStatus nodes = 1; }
 
-message DrainNodeRequest { string node_id = 1; uint32 timeout_sec = 2; }
+message DrainNodeRequest {
+  string node_id = 1;
+  uint32 timeout_sec = 2;
+  // Graceful (default): a primary shard moves only after its node confirmed it
+  // stopped serving the shard and flushed it to S3; a node that cannot (e.g.
+  // unreachable) keeps the shard and the drain reports why. Forced: move
+  // without that confirmation; writes the node has not flushed are lost.
+  bool force = 3;
+}
 message DrainNodeResponse {
   // Shards the node held when the call started and no longer holds.
   uint32 moved_shards = 1;
   uint32 remaining_shards = 2;
   bool complete = 3;
-  // Shards the controller could not place elsewhere, and why.
+  // Shards that could not move (no eligible node, or the node did not
+  // release them), and why.
   repeated string errors = 4;
 }
 message UndrainNodeRequest { string node_id = 1; }
@@ -130,11 +139,13 @@ message GetShardMapResponse { TableMetadata table = 1; repeated ShardAssignment 
 
 // ---- Controller -> node, on the node's API port ----
 service NodeControl {
-  // Hands shards over from a node whose etcd lease lapsed but that may still
-  // be serving (cut off from etcd only). For each shard hosted below
-  // `new_epoch` the node stops serving it (in-flight writes finish, later ones
-  // are refused), flushes it to S3, and from then on never opens it below
-  // `new_epoch`. Idempotent.
+  // Graceful drain, before anything is written to etcd: for each shard hosted
+  // below `new_epoch` the node stops serving it (in-flight writes finish, later
+  // ones are refused) and flushes it to S3, as one step: if the flush fails it
+  // serves the shard again and reports the error. A released shard is not
+  // opened below `new_epoch` again unless, after `hold_ms`, a fresh read of
+  // etcd still assigns it to this node (the move was never committed).
+  // Idempotent; a repeated call renews the hold.
   rpc ReleaseShards(ReleaseShardsRequest) returns (ReleaseShardsResponse);
 }
 
@@ -143,13 +154,15 @@ message ReleaseShardsRequest {
   // The node the caller means; a node with another id refuses (address reuse).
   string node_id = 1;
   repeated ShardRelease shards = 2;
+  uint64 hold_ms = 3;
 }
 message ShardReleaseResult {
   string table_id = 1;
   uint32 shard_id = 2;
-  // The node no longer serves the shard below new_epoch.
+  // The node no longer serves the shard below new_epoch, and everything it
+  // acknowledged is in S3.
   bool released = 3;
-  // Set when the flush to S3 failed: writes not yet in S3 are lost.
+  // Why not (the node still serves the shard).
   string error = 4;
 }
 message ReleaseShardsResponse { repeated ShardReleaseResult results = 1; }

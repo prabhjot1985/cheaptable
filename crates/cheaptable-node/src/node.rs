@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cheaptable_core::shard::{ShardRange, split_ranges};
 use cheaptable_storage::{ShardStore, ShardStoreConfig, shard_prefix};
@@ -62,15 +62,24 @@ pub struct Node {
     maintenance: Mutex<Option<JoinHandle<()>>>,
     /// Set in cluster mode: the id `NodeControl` callers must name.
     node_id: OnceLock<String>,
-    /// Shards released through `NodeControl.ReleaseShards`: the lowest epoch
-    /// this node may open each at again.
-    release_floor: Mutex<HashMap<ShardKey, u64>>,
+    /// Shards released through `NodeControl.ReleaseShards`.
+    release_floor: Mutex<HashMap<ShardKey, Floor>>,
+}
+
+/// A released shard is not opened below `epoch`, unless a read of etcd that
+/// started after `at + hold` still assigns it below `epoch`: the controller
+/// never committed the move.
+#[derive(Debug, Clone, Copy)]
+struct Floor {
+    epoch: u64,
+    at: Instant,
+    hold: Duration,
 }
 
 /// Outcome of [`Node::release_shard`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Released {
-    /// Closed and flushed to S3.
+    /// Stopped serving and flushed to S3.
     Flushed,
     /// Not hosted below the epoch: nothing to do.
     NotHosted,
@@ -145,7 +154,32 @@ impl Node {
             .lock()
             .unwrap()
             .get(&(table_id.to_owned(), shard_id))
-            .copied()
+            .map(|f| f.epoch)
+    }
+
+    /// Whether the release's hold is over (`now`), so a read of etcd started
+    /// from now on can tell whether the move was committed.
+    pub fn release_hold_over(&self, table_id: &str, shard_id: u32, now: Instant) -> bool {
+        self.release_floor
+            .lock()
+            .unwrap()
+            .get(&(table_id.to_owned(), shard_id))
+            .is_some_and(|f| now >= f.at + f.hold)
+    }
+
+    /// Lifts a release whose move was never committed: `read_started` is when
+    /// a read of etcd that still assigns the shard below the floor began. Only
+    /// a read that began after the hold counts.
+    pub fn lift_release(&self, table_id: &str, shard_id: u32, read_started: Instant) -> bool {
+        let mut floors = self.release_floor.lock().unwrap();
+        let key = (table_id.to_owned(), shard_id);
+        match floors.get(&key) {
+            Some(f) if read_started >= f.at + f.hold => {
+                floors.remove(&key);
+                true
+            }
+            _ => false,
+        }
     }
 
     fn below_floor(&self, key: &ShardKey, epoch: u64) -> bool {
@@ -153,27 +187,39 @@ impl Node {
             .lock()
             .unwrap()
             .get(key)
-            .is_some_and(|f| epoch < *f)
+            .is_some_and(|f| epoch < f.epoch)
     }
 
-    /// The controller took the shard away at `new_epoch`: stop serving it below
-    /// that epoch (in-flight writes finish, later ones fail), flush it to S3, and
-    /// never open it below `new_epoch` again. On a flush error the node has
-    /// still stopped serving the shard; the error says writes may be lost.
+    /// Graceful handover, before the controller writes the move to etcd: stop
+    /// serving the shard below `new_epoch` (in-flight writes finish, later ones
+    /// fail) and flush it to S3, as one step. If the flush fails the shard is
+    /// served again and the error returned. A released shard is not opened
+    /// below `new_epoch` again until [`Self::lift_release`]. Idempotent; a
+    /// repeated call renews the hold.
     pub async fn release_shard(
         &self,
         table_id: &str,
         shard_id: u32,
         new_epoch: u64,
+        hold: Duration,
     ) -> Result<Released> {
         let key = (table_id.to_owned(), shard_id);
-        {
+        let previous = {
             // Set before looking at the shard: an open racing this call either
             // sees the floor or inserts a shard the close below finds.
             let mut floors = self.release_floor.lock().unwrap();
-            let f = floors.entry(key.clone()).or_insert(new_epoch);
-            *f = (*f).max(new_epoch);
-        }
+            let previous = floors.get(&key).copied();
+            let epoch = previous.map_or(new_epoch, |f| f.epoch.max(new_epoch));
+            floors.insert(
+                key.clone(),
+                Floor {
+                    epoch,
+                    at: Instant::now(),
+                    hold,
+                },
+            );
+            previous
+        };
         let hosted_below = {
             let mut map = self.shards.write().unwrap();
             match map.get(&key) {
@@ -181,13 +227,26 @@ impl Node {
                 _ => None,
             }
         };
-        match hosted_below {
-            Some(sh) => {
-                sh.close().await?;
-                Ok(Released::Flushed)
-            }
-            None => Ok(Released::NotHosted),
+        let Some(sh) = hosted_below else {
+            return Ok(Released::NotHosted);
+        };
+        let Err(e) = sh.close().await else {
+            return Ok(Released::Flushed);
+        };
+        // Not flushed: undo. Serve the shard again (its WAL kept every frame not
+        // in S3) and lift the floor this call set.
+        {
+            let mut floors = self.release_floor.lock().unwrap();
+            match previous {
+                Some(f) => floors.insert(key.clone(), f),
+                None => floors.remove(&key),
+            };
         }
+        if let Err(re) = self.open_shard(sh.params()).await {
+            tracing::error!(table = %table_id, shard = shard_id, error = %re,
+                "reopening a shard whose release failed; the node reopens it when it can");
+        }
+        Err(e)
     }
 
     pub fn options(&self) -> &NodeOptions {
@@ -405,16 +464,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn released_shard_is_closed_and_never_reopened_below_the_new_epoch() {
+    async fn released_shard_is_closed_and_not_reopened_below_the_new_epoch() {
         let dir = tempfile::tempdir().unwrap();
         let s3 = dir.path().join("s3");
         std::fs::create_dir_all(&s3).unwrap();
         let os: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&s3).unwrap());
         let node = Node::new(os, None, NodeOptions::new(dir.path().join("wal")));
         let sh = node.open_shard(params(1)).await.unwrap();
+        let hold = Duration::from_millis(200);
 
+        let asked = Instant::now();
         assert_eq!(
-            node.release_shard("tbl", 0, 2).await.unwrap(),
+            node.release_shard("tbl", 0, 2, hold).await.unwrap(),
             Released::Flushed
         );
         assert!(node.shard("tbl", 0).is_none());
@@ -422,19 +483,25 @@ mod tests {
         assert_eq!(node.release_floor("tbl", 0), Some(2));
         // Idempotent; the floor never goes down.
         assert_eq!(
-            node.release_shard("tbl", 0, 1).await.unwrap(),
+            node.release_shard("tbl", 0, 1, hold).await.unwrap(),
             Released::NotHosted
         );
         assert_eq!(node.release_floor("tbl", 0), Some(2));
-
         assert!(node.open_shard(params(1)).await.is_err());
-        // Assigned back at a newer epoch: allowed, and not released by a
-        // repeated call for the older handoff.
-        node.open_shard(params(2)).await.unwrap();
-        assert_eq!(
-            node.release_shard("tbl", 0, 2).await.unwrap(),
-            Released::NotHosted
-        );
+
+        // A read of etcd from before the hold ended cannot lift it.
+        assert!(!node.release_hold_over("tbl", 0, asked));
+        assert!(!node.lift_release("tbl", 0, asked));
+        tokio::time::sleep(hold * 2).await;
+        let now = Instant::now();
+        assert!(node.release_hold_over("tbl", 0, now));
+        // One begun after it (still assigning the shard here) does.
+        assert!(node.lift_release("tbl", 0, now));
+        assert_eq!(node.release_floor("tbl", 0), None);
+        node.open_shard(params(1)).await.unwrap();
+
+        // A call for a move to the epoch the shard is already at does nothing.
+        node.release_shard("tbl", 0, 1, hold).await.unwrap();
         assert!(node.shard("tbl", 0).is_some());
         node.shutdown().await.unwrap();
     }
