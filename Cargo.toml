@@ -5,9 +5,11 @@ members = [
     "crates/cheaptable-core",
     "crates/cheaptable-wal",
     "crates/cheaptable-storage",
+    "crates/cheaptable-meta",
     "crates/cheaptable-node",
     "crates/cheaptable-control",
     "crates/cheaptable-compactor",
+    "tests/integration",
 ]
 
 [workspace.package]
@@ -23,6 +25,9 @@ cheaptable-proto = { path = "crates/cheaptable-proto" }
 cheaptable-core = { path = "crates/cheaptable-core" }
 cheaptable-wal = { path = "crates/cheaptable-wal" }
 cheaptable-storage = { path = "crates/cheaptable-storage" }
+cheaptable-meta = { path = "crates/cheaptable-meta" }
+cheaptable-node = { path = "crates/cheaptable-node" }
+cheaptable-control = { path = "crates/cheaptable-control" }
 
 # Storage engine — pinned per spec §11 (rolling single-minor upgrades only)
 slatedb = { version = "=0.18.1", features = ["wal_disable"] }

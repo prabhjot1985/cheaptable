@@ -34,6 +34,10 @@ message TableMetadata {
   uint64 default_ttl_sec = 11;
   uint64 idle_park_after_seconds = 12;
   map<string, string> tags = 13;
+  int64 created_at_ms = 14;
+  int64 updated_at_ms = 15;
+  // Why provisioning failed (status FAILED).
+  string error = 16;
 }
 
 message CreateTableRequest {
@@ -68,7 +72,66 @@ message UpdateTableRequest {
 message DeleteTableRequest { TenantContext tenant = 1; string table_name = 2; bool if_exists = 3; }
 message DeleteTableResponse {}
 
+// ---- D. Cluster operations (spec §5.2.D; operator only) ----
+service ClusterAdmin {
+  rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
+  // Moves every shard off the node and keeps new ones away until UndrainNode.
+  // Returns when the node hosts nothing or after timeout_sec; the drain carries on
+  // in the background either way.
+  rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
+  rpc UndrainNode(UndrainNodeRequest) returns (UndrainNodeResponse);
+  rpc GetShardMap(GetShardMapRequest) returns (GetShardMapResponse);
+}
+
+enum NodeState {
+  NODE_STATE_UNSPECIFIED = 0;
+  NODE_STATE_READY = 1;
+  NODE_STATE_DRAINING = 2;
+  // Lease expired but shards still name the node.
+  NODE_STATE_DOWN = 3;
+  NODE_STATE_STOPPING = 4;
+}
+
+message NodeStatus {
+  string node_id = 1;
+  string az = 2;
+  string grpc_addr = 3;
+  string wal_addr = 4;
+  string pool = 5;
+  optional string dedicated_tenant_id = 6;
+  NodeState state = 7;
+  uint64 nvme_total_bytes = 8;
+  uint64 nvme_free_bytes = 9;
+  uint32 max_shards = 10;
+  uint32 max_primaries = 11;
+  uint32 primaries = 12;
+  uint32 backups = 13;
+  uint32 total_shards = 14;
+  int64 started_at_ms = 15;
+}
+
+message ListNodesRequest { string az_filter = 1; NodeState state_filter = 2; }
+message ListNodesResponse { repeated NodeStatus nodes = 1; }
+
+message DrainNodeRequest { string node_id = 1; uint32 timeout_sec = 2; }
+message DrainNodeResponse {
+  // Shards the node held when the call started and no longer holds.
+  uint32 moved_shards = 1;
+  uint32 remaining_shards = 2;
+  bool complete = 3;
+  // Shards the controller could not place elsewhere, and why.
+  repeated string errors = 4;
+}
+message UndrainNodeRequest { string node_id = 1; }
+message UndrainNodeResponse {}
+
+message GetShardMapRequest { TenantContext tenant = 1; string table_name = 2; }
+message GetShardMapResponse { TableMetadata table = 1; repeated ShardAssignment shards = 2; }
+
 // ---- C. Internal node <-> control plane (spec §5.2.C) ----
+// Reserved. Since M2, nodes register (leased `nodes/<id>` keys), follow their
+// assignments (`shards/` watch) and report what they host (leased `reports/` keys)
+// directly in etcd, so no controller round trip sits on their critical path.
 service ControlPlaneInternal {
   rpc RegisterNode(NodeSpec) returns (RegisterNodeResponse);
   rpc ReportShardTelemetry(stream NodeTelemetry) returns (stream ControlDirective);
@@ -97,6 +160,9 @@ message ShardAssignment {
   repeated string replicas = 8;
   string state = 9;
   uint64 flushed_lsn = 10;
+  string primary_grpc_addr = 11;
+  // While MOVING: the previous primary, which must flush and release first.
+  string handoff_from = 12;
 }
 
 message RegisterNodeResponse {

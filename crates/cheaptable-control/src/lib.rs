@@ -1,4 +1,19 @@
-//! Control plane library (spec §4.2, §5, §6).
+//! Control plane (spec §4.2, §5, §6): leader election, AZ-aware placement, the
+//! table lifecycle (`CreateTable` saga, update, delete) and cluster operations
+//! (`ListNodes`, `DrainNode`, `GetShardMap`), all against the etcd schema in
+//! `cheaptable-meta`.
+//!
+//! TODO(M3): failover state machine (FENCING -> FenceAndQueryTail -> PromoteShard
+//! -> ACTIVE) and replica healing.
 
-pub mod keys;
+pub mod controller;
+pub mod error;
+pub mod leader;
 pub mod placement;
+pub mod service;
+pub mod spec;
+pub mod state;
+
+pub use controller::{Controller, ControllerConfig};
+pub use error::{ControlError, Result};
+pub use leader::ControllerHandle;

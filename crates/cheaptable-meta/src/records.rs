@@ -1,0 +1,381 @@
+//! Values stored under `/cheaptable/v1/` (spec §5.1), as JSON.
+//!
+//! JSON keeps the records readable with `etcdctl` and decodable by `valkv-apg`'s
+//! generic etcd mode. Enums use the proto's `SCREAMING_SNAKE_CASE` names. Readers
+//! ignore unknown fields so later milestones can add some without a migration.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DurabilityMode {
+    HaMultiAz,
+    NonHaSingleNode,
+}
+
+impl DurabilityMode {
+    pub fn is_ha(self) -> bool {
+        self == DurabilityMode::HaMultiAz
+    }
+}
+
+/// When a Non-HA write is acknowledged (spec §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum WalSync {
+    #[default]
+    Fsync,
+    Buffered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum BackupTier {
+    #[default]
+    StandardSnapshots,
+    PremiumPitr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TableStatus {
+    /// Shards placed; waiting for every node to report `READY`.
+    Creating,
+    /// Routing published; serving.
+    Active,
+    /// Routing withdrawn; nodes are releasing the shards.
+    Deleting,
+    /// Provisioning failed; being torn down like `Deleting`.
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ShardState {
+    Creating,
+    Active,
+    /// The primary changed; the new one opens once `handoff_from` released it.
+    Moving,
+    /// Every node must release the shard (table deleted or creation failed).
+    Deleting,
+}
+
+impl ShardState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShardState::Creating => "CREATING",
+            ShardState::Active => "ACTIVE",
+            ShardState::Moving => "MOVING",
+            ShardState::Deleting => "DELETING",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NodeState {
+    #[default]
+    Ready,
+    /// Shutting down gracefully: flushing and releasing its shards.
+    Stopping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Pool {
+    #[default]
+    Shared,
+    Dedicated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Role {
+    Primary,
+    Backup,
+    NonHaOwner,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReportState {
+    /// Serving (primary / owner) or accepting frames (backup).
+    Ready,
+    /// Could not open, or could not release; `error` says why. Retried.
+    Failed,
+}
+
+/// `control/leader/<lease>`: the elected `cheaptable-control`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaderRecord {
+    pub controller_id: String,
+    /// Admin gRPC endpoint, e.g. `http://10.0.1.5:7300`.
+    pub endpoint: String,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NodeCapacity {
+    pub nvme_total_bytes: u64,
+    pub nvme_free_bytes: u64,
+    pub max_shards: u32,
+    pub max_primaries: u32,
+}
+
+/// `nodes/<node_id>`, under the node's lease: present iff the node is alive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeRecord {
+    pub node_id: String,
+    pub az: String,
+    /// DataPlane gRPC address the proxy dials, `host:port`.
+    pub grpc_addr: String,
+    /// Replication address (M3).
+    pub wal_addr: String,
+    #[serde(default)]
+    pub pool: Pool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedicated_tenant_id: Option<String>,
+    #[serde(default)]
+    pub state: NodeState,
+    pub capacity: NodeCapacity,
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub version: String,
+}
+
+/// `drains/<node_id>`: operator asked to move every shard off the node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrainRecord {
+    pub node_id: String,
+    pub requested_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TenantTier {
+    #[default]
+    Shared,
+    Dedicated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Quotas {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tables: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_shards: Option<u32>,
+}
+
+/// `tenants/<tenant_id>`. M2 reads only the tier and table quotas; the tenant
+/// admin API, API keys and rate limits come in M4.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TenantRecord {
+    pub tenant_id: String,
+    #[serde(default)]
+    pub tier: TenantTier,
+    #[serde(default)]
+    pub quotas: Quotas,
+}
+
+/// `tables/<tenant_id>/<table_name>`: `TableMetadata`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableRecord {
+    pub tenant_id: String,
+    pub table_name: String,
+    pub table_id: String,
+    pub durability_mode: DurabilityMode,
+    /// Non-HA only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_ha_wal_sync: Option<WalSync>,
+    #[serde(default)]
+    pub backup_tier: BackupTier,
+    pub pitr_retention_days: u32,
+    pub shard_count: u32,
+    pub status: TableStatus,
+    pub s3_prefix: String,
+    pub default_ttl_sec: u64,
+    pub idle_park_after_seconds: u64,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    /// Why provisioning failed (`FAILED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl TableRecord {
+    pub fn wal_sync(&self) -> WalSync {
+        self.non_ha_wal_sync.unwrap_or_default()
+    }
+}
+
+/// `shards/<table_id>/<shard_id>`: the authoritative `ShardAssignment`.
+///
+/// Carries the table settings a node needs to open the shard, so a node watches
+/// only `shards/`. The controller keeps them in step with the table.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardRecord {
+    pub tenant_id: String,
+    pub table_name: String,
+    pub table_id: String,
+    pub shard_id: u32,
+    pub epoch: u64,
+    pub hash_start: u64,
+    /// Inclusive.
+    pub hash_end: u64,
+    pub ha_mode: DurabilityMode,
+    /// Primary (HA) or owner (Non-HA).
+    pub primary_node_id: String,
+    /// HA backups, in AZs other than the primary's and each other's.
+    #[serde(default)]
+    pub replicas: Vec<String>,
+    pub state: ShardState,
+    /// While `MOVING`: the previous primary. The new primary opens the shard only
+    /// after this node has flushed it to S3 and withdrawn its report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_from: Option<String>,
+    #[serde(default)]
+    pub flushed_lsn: u64,
+    #[serde(default)]
+    pub wal_sync: WalSync,
+    pub default_ttl_sec: u64,
+    pub idle_park_after_seconds: u64,
+}
+
+impl ShardRecord {
+    /// `node_id`'s role in this shard, if any.
+    pub fn role_of(&self, node_id: &str) -> Option<Role> {
+        if self.primary_node_id == node_id {
+            Some(if self.ha_mode.is_ha() {
+                Role::Primary
+            } else {
+                Role::NonHaOwner
+            })
+        } else if self.replicas.iter().any(|r| r == node_id) {
+            Some(Role::Backup)
+        } else {
+            None
+        }
+    }
+
+    /// Every node that may hold state for this shard.
+    pub fn members(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.primary_node_id.as_str())
+            .chain(self.replicas.iter().map(String::as_str))
+            .chain(self.handoff_from.as_deref())
+    }
+}
+
+/// `routing/<tenant_id>/<table_name>/<shard_id>`: the lean entry `valkv-apg` watches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingEntry {
+    pub table_id: String,
+    pub shard_id: u32,
+    pub hash_start: u64,
+    pub hash_end: u64,
+    pub epoch: u64,
+    pub primary_node_id: String,
+    /// Empty while the primary is down.
+    pub primary_grpc_addr: String,
+    pub state: ShardState,
+}
+
+/// `reports/<node_id>/<table_id>/<shard_id>`, under the node's lease: what the
+/// node actually hosts. Gone when the node released the shard or died.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardReport {
+    pub node_id: String,
+    pub table_id: String,
+    pub shard_id: u32,
+    pub epoch: u64,
+    pub role: Role,
+    pub state: ReportState,
+    #[serde(default)]
+    pub applied_lsn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// `gc/<table_id>`: a deleted table's S3 prefix, for the M5 garbage collector.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcRecord {
+    pub tenant_id: String,
+    pub table_name: String,
+    pub table_id: String,
+    pub s3_prefix: String,
+    pub deleted_at_ms: i64,
+    pub reason: String,
+    /// Why provisioning failed, for a table that never became active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shard() -> ShardRecord {
+        ShardRecord {
+            tenant_id: "t".into(),
+            table_name: "orders".into(),
+            table_id: "tid".into(),
+            shard_id: 0,
+            epoch: 1,
+            hash_start: 0,
+            hash_end: u64::MAX,
+            ha_mode: DurabilityMode::HaMultiAz,
+            primary_node_id: "a".into(),
+            replicas: vec!["b".into(), "c".into()],
+            state: ShardState::Active,
+            handoff_from: None,
+            flushed_lsn: 0,
+            wal_sync: WalSync::Fsync,
+            default_ttl_sec: 0,
+            idle_park_after_seconds: 300,
+        }
+    }
+
+    #[test]
+    fn json_shape() {
+        let s = shard();
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["ha_mode"], "HA_MULTI_AZ");
+        assert_eq!(j["state"], "ACTIVE");
+        assert_eq!(j["hash_end"], u64::MAX);
+        assert!(j.get("handoff_from").is_none());
+        let back: ShardRecord = serde_json::from_value(j).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let t: TenantRecord =
+            serde_json::from_str(r#"{"tenant_id":"t","kms_key_arn":"x","quotas":{"max_wcu":5}}"#)
+                .unwrap();
+        assert_eq!(t.tier, TenantTier::Shared);
+        assert_eq!(t.quotas, Quotas::default());
+    }
+
+    #[test]
+    fn roles() {
+        let mut s = shard();
+        assert_eq!(s.role_of("a"), Some(Role::Primary));
+        assert_eq!(s.role_of("c"), Some(Role::Backup));
+        assert_eq!(s.role_of("z"), None);
+        s.ha_mode = DurabilityMode::NonHaSingleNode;
+        s.replicas.clear();
+        s.handoff_from = Some("z".into());
+        assert_eq!(s.role_of("a"), Some(Role::NonHaOwner));
+        assert_eq!(s.members().collect::<Vec<_>>(), vec!["a", "z"]);
+    }
+}

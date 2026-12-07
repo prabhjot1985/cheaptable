@@ -1,6 +1,6 @@
 # cheaptable-control: leader-elected control plane (spec §5). Leader election
-# is through etcd, so extra replicas are standbys; one is enough until M2's
-# election exists. On the controller node (class controller).
+# is through etcd, so extra replicas are standbys that take over within the
+# election lease (5 s). On the controller node (class controller).
 
 [service]
 id           = "cheaptable-control"
@@ -37,4 +37,5 @@ min_healthy_time = "10s"
 CT_CONTROLLER_ID  = "${node.id}"
 CT_ETCD_ENDPOINTS = "{{ETCD_ENDPOINTS}}"
 CT_LISTEN         = "0.0.0.0:7300"
+CT_ADVERTISE_ADDR = "${node.advertise_ip}:7300"
 RUST_LOG          = "{{RUST_LOG}}"

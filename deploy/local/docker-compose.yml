@@ -1,6 +1,18 @@
 # Local dev stack: 3-node etcd + LocalStack (S3 emulator). See spec §13 M1/M2.
 # S3 endpoint: http://127.0.0.1:4566, bucket `cheaptable`, credentials test/test,
 # region us-east-1.
+#
+#   docker compose up -d                      # etcd + LocalStack only (dev, tests)
+#   docker compose --profile cluster up -d    # + cheaptable-control + 6 nodes
+#
+# The cluster profile builds the images from the workspace Dockerfile. Nodes are
+# labelled across 3 simulated AZs (2 each); the controller listens on
+# 127.0.0.1:7300 and nodes on 127.0.0.1:7401-7406. Drive it with cheaptable-ctl:
+#
+#   cargo run -p cheaptable-control --bin cheaptable-ctl -- list-nodes
+#   cargo run -p cheaptable-control --bin cheaptable-ctl -- \
+#     create-table --tenant dev --table events --mode ha --shards 6
+#   cargo run -p cheaptable-control --bin cheaptable-ctl -- drain-node node-1
 services:
   etcd-1: &etcd
     image: quay.io/coreos/etcd:v3.5.17
@@ -36,3 +48,59 @@ services:
     volumes:
       - ./localstack/init-s3.sh:/etc/localstack/init/ready.d/init-s3.sh:ro
     ports: ["4566:4566"]
+
+  # ---- cluster profile: control plane + 6 partition nodes in 3 fake AZs ----
+  control:
+    profiles: [cluster]
+    build: { context: ../.., args: { BIN: cheaptable-control } }
+    image: cheaptable-control:dev
+    environment:
+      CT_CONTROLLER_ID: control-1
+      CT_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
+      CT_LISTEN: 0.0.0.0:7300
+      CT_ADVERTISE_ADDR: 127.0.0.1:7300
+      RUST_LOG: info
+    ports: ["7300:7300"]
+    depends_on: [etcd-1, etcd-2, etcd-3]
+
+  node-1: &node
+    profiles: [cluster]
+    build: { context: ../.., args: { BIN: cheaptable-node } }
+    image: cheaptable-node:dev
+    environment: &node-env
+      CT_NODE_ID: node-1
+      CT_AZ: sim-az-a
+      CT_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
+      CT_LISTEN: 0.0.0.0:7400
+      # Published so that clients on the host can follow the routing table.
+      CT_ADVERTISE_ADDR: 127.0.0.1:7401
+      CT_WAL_DIR: /wal
+      CT_S3_BUCKET: cheaptable
+      CT_S3_REGION: us-east-1
+      CT_S3_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      RUST_LOG: info
+    tmpfs: [/wal:uid=65532]
+    ports: ["7401:7400"]
+    depends_on: [etcd-1, etcd-2, etcd-3, localstack]
+  node-2:
+    <<: *node
+    environment: { <<: *node-env, CT_NODE_ID: node-2, CT_AZ: sim-az-a, CT_ADVERTISE_ADDR: "127.0.0.1:7402" }
+    ports: ["7402:7400"]
+  node-3:
+    <<: *node
+    environment: { <<: *node-env, CT_NODE_ID: node-3, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7403" }
+    ports: ["7403:7400"]
+  node-4:
+    <<: *node
+    environment: { <<: *node-env, CT_NODE_ID: node-4, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7404" }
+    ports: ["7404:7400"]
+  node-5:
+    <<: *node
+    environment: { <<: *node-env, CT_NODE_ID: node-5, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7405" }
+    ports: ["7405:7400"]
+  node-6:
+    <<: *node
+    environment: { <<: *node-env, CT_NODE_ID: node-6, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7406" }
+    ports: ["7406:7400"]

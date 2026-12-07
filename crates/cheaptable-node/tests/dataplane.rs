@@ -578,7 +578,7 @@ async fn concurrent_writes_across_partitions() {
     for w in 0..32 {
         assert_eq!(scan_all(&mut c, &r, &format!("pk{w}")).await.len(), 25);
     }
-    let applied: u64 = n.node.shards().map(|s| s.applied_lsn()).sum();
+    let applied: u64 = n.node.shards().iter().map(|s| s.applied_lsn()).sum();
     assert_eq!(applied, 32 * 25);
     n.stop().await;
 }

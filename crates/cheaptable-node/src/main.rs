@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use cheaptable_node::{Node, NodeOptions, StaticConfig, server};
+use cheaptable_meta::{DEFAULT_ROOT, MetaStore, Pool};
+use cheaptable_node::{ClusterAgent, ClusterConfig, Node, NodeOptions, StaticConfig, server};
 use cheaptable_storage::{CacheConfig, DiskCacheConfig, S3Config, build_db_cache, s3_object_store};
 use cheaptable_wal::IoMode;
 use clap::Parser;
@@ -23,7 +24,7 @@ struct Args {
     /// gRPC DataPlane + `/healthz` listener. Port 0 picks a free port.
     #[arg(long, env = "CT_LISTEN", default_value = "0.0.0.0:7400")]
     listen: SocketAddr,
-    /// Replication listener (M3; unused in M1).
+    /// Replication listener (M3; unused until then).
     #[arg(long, env = "CT_WAL_LISTEN", default_value = "0.0.0.0:7401")]
     wal_listen: SocketAddr,
     #[arg(long, env = "CT_WAL_DIR", default_value = "./data/wal")]
@@ -31,16 +32,35 @@ struct Args {
     /// `auto` (io_uring when available), `std` or `uring`.
     #[arg(long, env = "CT_WAL_IO", default_value = "auto")]
     wal_io: String,
-    /// Static shard config (JSON, see `cheaptable_node::config`). Without it the node
-    /// hosts no shards; M2 replaces it with assignments from etcd.
-    #[arg(long, env = "CT_SHARDS_CONFIG")]
+    /// Static shard config (JSON, see `cheaptable_node::config`): single-node mode
+    /// without a control plane.
+    #[arg(long, env = "CT_SHARDS_CONFIG", conflicts_with = "etcd_endpoints")]
     shards_config: Option<PathBuf>,
-    #[arg(
-        long,
-        env = "CT_CONTROL_ENDPOINT",
-        default_value = "http://127.0.0.1:7300"
-    )]
-    control_endpoint: String,
+    /// Cluster mode: register in etcd and host the shards the control plane assigns.
+    #[arg(long, env = "CT_ETCD_ENDPOINTS", value_delimiter = ',')]
+    etcd_endpoints: Vec<String>,
+    /// Root of the cluster's etcd keys.
+    #[arg(long, env = "CT_ETCD_PREFIX", default_value = DEFAULT_ROOT)]
+    etcd_prefix: String,
+    /// DataPlane address published to the proxy (`host:port`). Defaults to the
+    /// listen address, with 127.0.0.1 for an unspecified IP.
+    #[arg(long, env = "CT_ADVERTISE_ADDR")]
+    advertise_addr: Option<String>,
+    /// Replication address published for peers (M3); like `--advertise-addr`.
+    #[arg(long, env = "CT_WAL_ADVERTISE_ADDR")]
+    wal_advertise_addr: Option<String>,
+    /// Placement pool: `shared`, or `dedicated` with `--dedicated-tenant-id`.
+    #[arg(long, env = "CT_POOL", default_value = "shared")]
+    pool: String,
+    #[arg(long, env = "CT_DEDICATED_TENANT_ID")]
+    dedicated_tenant_id: Option<String>,
+    #[arg(long, env = "CT_MAX_SHARDS", default_value_t = 512)]
+    max_shards: u32,
+    #[arg(long, env = "CT_MAX_PRIMARIES", default_value_t = 256)]
+    max_primaries: u32,
+    /// Overrides the WAL file system's size for placement.
+    #[arg(long, env = "CT_NVME_TOTAL_BYTES")]
+    nvme_total_bytes: Option<u64>,
     #[arg(long, env = "CT_S3_BUCKET")]
     s3_bucket: Option<String>,
     #[arg(long, env = "CT_S3_REGION")]
@@ -118,10 +138,21 @@ async fn main() -> anyhow::Result<()> {
             &std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?,
         )?,
-        None => {
-            tracing::warn!("no --shards-config: hosting no shards until M2 assigns them");
-            StaticConfig { tables: vec![] }
+        None => StaticConfig { tables: vec![] },
+    };
+    if args.shards_config.is_none() && args.etcd_endpoints.is_empty() {
+        tracing::warn!("neither --shards-config nor --etcd-endpoints: hosting no shards");
+    }
+    let pool = match args.pool.as_str() {
+        "shared" => Pool::Shared,
+        "dedicated" => {
+            anyhow::ensure!(
+                args.dedicated_tenant_id.is_some(),
+                "--pool dedicated needs --dedicated-tenant-id"
+            );
+            Pool::Dedicated
         }
+        other => anyhow::bail!("unknown --pool {other:?}"),
     };
     let mut opts = NodeOptions::new(&args.wal_dir);
     opts.wal_config.io = match args.wal_io.as_str() {
@@ -146,11 +177,42 @@ async fn main() -> anyhow::Result<()> {
     let node = Node::open(config, object_store(&args)?, Some(cache), opts).await?;
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
+    let local = listener.local_addr()?;
+    let advertise = |a: &Option<String>, port: u16| {
+        a.clone().unwrap_or_else(|| {
+            if local.ip().is_unspecified() {
+                format!("127.0.0.1:{port}")
+            } else {
+                format!("{}:{port}", local.ip())
+            }
+        })
+    };
+    let agent = if args.etcd_endpoints.is_empty() {
+        None
+    } else {
+        let meta = MetaStore::connect(&args.etcd_endpoints, &args.etcd_prefix).await?;
+        let mut cfg = ClusterConfig::new(
+            &args.node_id,
+            &args.az,
+            advertise(&args.advertise_addr, local.port()),
+        );
+        cfg.wal_addr = advertise(&args.wal_advertise_addr, args.wal_listen.port());
+        cfg.pool = pool;
+        cfg.dedicated_tenant_id = args.dedicated_tenant_id.clone();
+        cfg.max_shards = args.max_shards;
+        cfg.max_primaries = args.max_primaries;
+        cfg.nvme_total_bytes = args.nvme_total_bytes;
+        Some(ClusterAgent::start(Arc::clone(&node), meta, cfg).await?)
+    };
     // Tests and scripts wait for this line (it carries the real port for `:0`).
-    println!("listening on {}", listener.local_addr()?);
+    println!("listening on {local}");
     server::serve(listener, Arc::clone(&node), shutdown_signal()).await?;
 
     tracing::info!("shutting down: flushing shards to S3");
-    node.shutdown().await?;
+    match agent {
+        // Closes every shard, then leaves the cluster.
+        Some(agent) => agent.shutdown().await?,
+        None => node.shutdown().await?,
+    }
     Ok(())
 }

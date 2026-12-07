@@ -354,7 +354,9 @@ name = "cheaptable-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "cheaptable-core",
+ "cheaptable-meta",
  "cheaptable-proto",
  "clap",
  "etcd-client",
@@ -380,6 +382,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheaptable-integration-tests"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cheaptable-control",
+ "cheaptable-core",
+ "cheaptable-meta",
+ "cheaptable-node",
+ "cheaptable-proto",
+ "cheaptable-storage",
+ "cheaptable-wal",
+ "etcd-client",
+ "slatedb",
+ "tempfile",
+ "tokio",
+ "tonic",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "cheaptable-meta"
+version = "0.1.0"
+dependencies = [
+ "etcd-client",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "cheaptable-node"
 version = "0.1.0"
 dependencies = [
@@ -387,6 +422,7 @@ dependencies = [
  "axum",
  "bytes",
  "cheaptable-core",
+ "cheaptable-meta",
  "cheaptable-proto",
  "cheaptable-storage",
  "cheaptable-wal",
