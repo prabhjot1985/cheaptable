@@ -39,3 +39,9 @@ CT_ETCD_ENDPOINTS = "{{ETCD_ENDPOINTS}}"
 CT_LISTEN         = "0.0.0.0:7300"
 CT_ADVERTISE_ADDR = "${node.advertise_ip}:7300"
 RUST_LOG          = "{{RUST_LOG}}"
+# Publish tenants, keys and shard maps for valkv-apg (etcd mode).
+CT_APG_PREFIX          = "{{APG_ETCD_PREFIX}}"
+CT_APG_BASE_DOMAIN     = "{{BASE_DOMAIN}}"
+CT_APG_BASE_DOMAIN_TLS = "{{BASE_DOMAIN_TLS}}"
+# Quotas are counted per proxy: each gets 1/EDGE_REPLICAS of a tenant's.
+CT_APG_PROXY_COUNT     = "{{EDGE_REPLICAS}}"

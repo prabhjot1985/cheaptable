@@ -72,6 +72,132 @@ message UpdateTableRequest {
 message DeleteTableRequest { TenantContext tenant = 1; string table_name = 2; bool if_exists = 3; }
 message DeleteTableResponse {}
 
+// ---- B. Tenants and credentials (spec §5.2.B; operator only) ----
+// Not routed through the proxy. A tenant's data and table APIs are reached
+// through valkv-apg at <tenant_id>.<base domain> with an API key or a JWT.
+service TenantAdmin {
+  rpc CreateTenant(CreateTenantRequest) returns (Tenant);
+  rpc GetTenant(GetTenantRequest) returns (Tenant);
+  rpc ListTenants(ListTenantsRequest) returns (ListTenantsResponse);
+  // Changes only the fields set.
+  rpc UpdateTenant(UpdateTenantRequest) returns (Tenant);
+  // Refused while the tenant has tables. Revokes its API keys.
+  rpc DeleteTenant(DeleteTenantRequest) returns (DeleteTenantResponse);
+  // The key is returned once, here; only its SHA-256 is kept.
+  rpc CreateApiKey(CreateApiKeyRequest) returns (CreateApiKeyResponse);
+  rpc RevokeApiKey(RevokeApiKeyRequest) returns (RevokeApiKeyResponse);
+  rpc ListApiKeys(ListApiKeysRequest) returns (ListApiKeysResponse);
+}
+
+enum TenantTier {
+  TENANT_TIER_UNSPECIFIED = 0;
+  TENANT_TIER_SHARED = 1;
+  // Shards only on nodes started with --pool dedicated --dedicated-tenant-id.
+  TENANT_TIER_DEDICATED = 2;
+}
+
+enum TenantStatus {
+  TENANT_STATUS_UNSPECIFIED = 0;
+  TENANT_STATUS_ACTIVE = 1;
+  // Requests through the proxy are refused (403); data is kept.
+  TENANT_STATUS_SUSPENDED = 2;
+}
+
+enum ApiKeyRole {
+  API_KEY_ROLE_UNSPECIFIED = 0;
+  // GetEntity, Query, GetTable, ListTables.
+  READ_ONLY = 1;
+  // READ_ONLY plus writes and batches.
+  READ_WRITE = 2;
+  // READ_WRITE plus table management.
+  TENANT_ADMIN = 3;
+}
+
+// Unset fields: no limit (tables and shards: the controller's default).
+// Rates are per second for the whole proxy fleet.
+message TenantQuotas {
+  optional uint32 max_tables = 1;
+  optional uint32 max_shards = 2;
+  optional uint32 max_wcu = 3;
+  optional uint32 max_rcu = 4;
+  optional uint64 max_bytes_per_sec = 5;
+  optional uint32 max_concurrent_inflight = 6;
+  optional uint64 max_memtable_bytes = 7;
+}
+
+// Bearer tokens from the tenant's identity provider; the role_claim names
+// the token's role: readonly, readwrite or admin.
+message JwtConfig {
+  string issuer = 1;
+  string jwks_url = 2;
+  repeated string audiences = 3;
+  // Default ct_role.
+  string role_claim = 4;
+}
+
+message Tenant {
+  string tenant_id = 1;
+  TenantTier tier = 2;
+  TenantStatus status = 3;
+  TenantQuotas quotas = 4;
+  string kms_key_arn = 5;
+  optional JwtConfig jwt = 6;
+  int64 created_at_ms = 7;
+  int64 updated_at_ms = 8;
+  // Where its data and table APIs are served, e.g. acme.ct.example.com.
+  string endpoint_host = 9;
+}
+
+message CreateTenantRequest {
+  // A DNS label: lower-case letters, digits and '-', 1-63 characters.
+  string tenant_id = 1;
+  TenantTier tier = 2;
+  TenantQuotas quotas = 3;
+  string kms_key_arn = 4;
+  optional JwtConfig jwt = 5;
+}
+message GetTenantRequest { string tenant_id = 1; }
+message ListTenantsRequest { string cursor = 1; uint32 limit = 2; }
+message ListTenantsResponse { repeated Tenant tenants = 1; string next_cursor = 2; }
+message UpdateTenantRequest {
+  string tenant_id = 1;
+  optional TenantTier tier = 2;
+  optional TenantStatus status = 3;
+  // Replaces the quotas when set.
+  optional TenantQuotas quotas = 4;
+  optional string kms_key_arn = 5;
+  optional JwtConfig jwt = 6;
+  bool clear_jwt = 7;
+}
+message DeleteTenantRequest { string tenant_id = 1; }
+message DeleteTenantResponse {}
+
+message ApiKey {
+  string tenant_id = 1;
+  string key_id = 2;
+  ApiKeyRole role = 3;
+  string description = 4;
+  int64 created_at_ms = 5;
+  // 0: never.
+  int64 expires_at_ms = 6;
+}
+message CreateApiKeyRequest {
+  string tenant_id = 1;
+  ApiKeyRole role = 2;
+  string description = 3;
+  // 0: never.
+  int64 expires_at_ms = 4;
+}
+message CreateApiKeyResponse {
+  ApiKey key = 1;
+  // ct_live_<key_id>_<secret>; shown only here. Send it as x-api-key.
+  string api_key = 2;
+}
+message RevokeApiKeyRequest { string tenant_id = 1; string key_id = 2; }
+message RevokeApiKeyResponse {}
+message ListApiKeysRequest { string tenant_id = 1; }
+message ListApiKeysResponse { repeated ApiKey keys = 1; }
+
 // ---- D. Cluster operations (spec §5.2.D; operator only) ----
 service ClusterAdmin {
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);

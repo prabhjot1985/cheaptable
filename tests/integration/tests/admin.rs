@@ -89,7 +89,9 @@ async fn create_table_semantics() {
         quotas: Quotas {
             max_tables: Some(1),
             max_shards: Some(4),
+            ..Default::default()
         },
+        ..Default::default()
     })
     .await;
     let e = admin
@@ -115,6 +117,7 @@ async fn create_table_semantics() {
         tenant_id: "big".into(),
         tier: TenantTier::Dedicated,
         quotas: Quotas::default(),
+        ..Default::default()
     })
     .await;
     let e = admin
@@ -406,5 +409,66 @@ async fn leader_failover() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(c.controllers[follower].controller().is_leader());
     assert!(!c.controllers[2].controller().is_leader());
+    c.shutdown().await;
+}
+
+/// DEDICATED tenants (spec §8.3) get nodes of their own: their shards go
+/// only to nodes dedicated to them, and nobody else's go there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedicated_tenants_get_their_own_nodes() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    c.start_controller("ctl-1").await;
+    for az in AZS {
+        c.start_node(&format!("{az}-shared"), az).await;
+        c.dedicate_next = Some("big".into());
+        c.start_node(&format!("{az}-big"), az).await;
+    }
+    let meta = c.meta.clone();
+    wait_until("nodes to register", Duration::from_secs(10), || {
+        let meta = meta.clone();
+        async move {
+            meta.list::<NodeRecord>(&meta.keys().nodes())
+                .await
+                .unwrap()
+                .len()
+                == 6
+        }
+    })
+    .await;
+    c.put_tenant(&TenantRecord {
+        tenant_id: "big".into(),
+        tier: TenantTier::Dedicated,
+        ..Default::default()
+    })
+    .await;
+    let mut admin = c.admin().await;
+    let big = admin
+        .create_table(create_req("big", "t", DurabilityMode::HaMultiAz, 4))
+        .await
+        .unwrap()
+        .into_inner();
+    let small = admin
+        .create_table(create_req("small", "t", DurabilityMode::HaMultiAz, 4))
+        .await
+        .unwrap()
+        .into_inner();
+    for s in c.shards(&big.table_id).await {
+        for n in s.log_members() {
+            assert!(n.ends_with("-big"), "big's shard {} on {n}", s.shard_id);
+        }
+    }
+    for s in c.shards(&small.table_id).await {
+        for n in s.log_members() {
+            assert!(
+                n.ends_with("-shared"),
+                "small's shard {} on {n}",
+                s.shard_id
+            );
+        }
+    }
+    let r = Router::new(&c, "big", "t");
+    r.upsert("pk", "row", 1).await.unwrap();
+    assert_eq!(r.get("pk", "row").await.unwrap(), Some(1));
     c.shutdown().await;
 }

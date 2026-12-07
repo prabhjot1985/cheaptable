@@ -11,9 +11,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod apg;
+pub mod pki;
+
 use cheaptable_control::{Controller, ControllerConfig, ControllerHandle};
 use cheaptable_core::shard::partition_hash;
 use cheaptable_meta::{MetaStore, RoutingEntry, ShardRecord, TableRecord, TenantRecord};
+pub use cheaptable_net::InternalTls;
 use cheaptable_node::{ClusterAgent, ClusterConfig, Node, NodeOptions, server};
 use cheaptable_proto::v1 as pb;
 use cheaptable_storage::ShardStoreConfig;
@@ -80,6 +84,7 @@ impl Served {
 
 pub struct TestController {
     pub id: String,
+    tls: Option<Arc<InternalTls>>,
     pub handle: Option<ControllerHandle>,
     served: Served,
 }
@@ -89,7 +94,7 @@ impl TestController {
         &self.handle.as_ref().expect("running").controller
     }
     pub fn endpoint(&self) -> String {
-        format!("http://{}", self.served.addr)
+        cheaptable_net::url(&self.served.addr.to_string(), self.tls.as_deref())
     }
 }
 
@@ -122,6 +127,10 @@ pub struct Cluster {
     pub nodes: BTreeMap<String, TestNode>,
     /// Controller settings for [`Self::start_controller`].
     pub controller_config: ConfigFn,
+    /// Mutual TLS for every listener and client, set before starting anything.
+    pub tls: Option<Arc<InternalTls>>,
+    /// The tenant the next started node is dedicated to (`DEDICATED` pool).
+    pub dedicate_next: Option<String>,
 }
 
 impl Cluster {
@@ -140,6 +149,8 @@ impl Cluster {
             dir,
             controllers: vec![],
             nodes: BTreeMap::new(),
+            tls: None,
+            dedicate_next: None,
             controller_config: Box::new(|id, endpoint| {
                 let mut c = ControllerConfig::new(id, endpoint);
                 c.create_timeout = Duration::from_secs(10);
@@ -156,7 +167,11 @@ impl Cluster {
             .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let cfg = (self.controller_config)(id, &format!("http://{addr}"));
+        let mut cfg = (self.controller_config)(
+            id,
+            &cheaptable_net::url(&addr.to_string(), self.tls.as_deref()),
+        );
+        cfg.tls = self.tls.clone();
         let handle = ControllerHandle::spawn(Controller::new(meta, cfg));
         let (tx, rx) = oneshot::channel();
         let c = Arc::clone(&handle.controller);
@@ -169,6 +184,7 @@ impl Cluster {
         });
         self.controllers.push(TestController {
             id: id.into(),
+            tls: self.tls.clone(),
             handle: Some(handle),
             served: Served {
                 addr,
@@ -219,14 +235,26 @@ impl Cluster {
 
     pub async fn admin(&self) -> AdminClient<Channel> {
         let i = self.leader().await;
-        AdminClient::connect(self.controllers[i].endpoint())
-            .await
-            .unwrap()
+        AdminClient::new(self.channel(&self.controllers[i].endpoint()).await)
     }
 
     pub async fn cluster_admin(&self) -> ClusterAdminClient<Channel> {
         let i = self.leader().await;
-        ClusterAdminClient::connect(self.controllers[i].endpoint())
+        ClusterAdminClient::new(self.channel(&self.controllers[i].endpoint()).await)
+    }
+
+    pub async fn tenant_admin(&self) -> pb::tenant_admin_client::TenantAdminClient<Channel> {
+        let i = self.leader().await;
+        pb::tenant_admin_client::TenantAdminClient::new(
+            self.channel(&self.controllers[i].endpoint()).await,
+        )
+    }
+
+    /// A channel to `addr`, over mutual TLS when the cluster uses it.
+    pub async fn channel(&self, addr: &str) -> Channel {
+        cheaptable_net::endpoint(addr, self.tls.as_deref())
+            .unwrap()
+            .connect()
             .await
             .unwrap()
     }
@@ -266,6 +294,7 @@ impl Cluster {
             maintenance_interval: Duration::from_millis(200),
             // A write that cannot reach a backup fails fast.
             write_timeout: Duration::from_secs(3),
+            tls: self.tls.clone(),
             ..NodeOptions::new(&wal_root)
         };
         let node = Node::new(Arc::clone(&self.os), None, opts);
@@ -287,6 +316,10 @@ impl Cluster {
         cfg.resync_every = Duration::from_millis(500);
         // Plenty of room on any dev machine's disk.
         cfg.nvme_total_bytes = Some(u64::MAX / 2);
+        if let Some(t) = self.dedicate_next.take() {
+            cfg.pool = cheaptable_meta::Pool::Dedicated;
+            cfg.dedicated_tenant_id = Some(t);
+        }
         let agent = ClusterAgent::start(Arc::clone(&node), meta, cfg)
             .await
             .unwrap();
@@ -366,9 +399,7 @@ impl Cluster {
 
     /// A data-plane client of node `id` itself, whatever the routes say.
     pub async fn data_plane(&self, id: &str) -> DataPlaneClient<Channel> {
-        DataPlaneClient::connect(format!("http://{}", self.nodes[id].addr()))
-            .await
-            .unwrap()
+        DataPlaneClient::new(self.channel(&self.nodes[id].addr().to_string()).await)
     }
 
     pub async fn shard(&self, table_id: &str, shard_id: u32) -> ShardRecord {
@@ -581,7 +612,7 @@ impl<'a> Router<'a> {
             return None;
         }
         Some((
-            format!("http://{}", r.primary_grpc_addr),
+            r.primary_grpc_addr,
             pb::ShardRoute {
                 table_id: r.table_id,
                 shard_id: r.shard_id,
@@ -598,10 +629,16 @@ impl<'a> Router<'a> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let res = match self.route(pk).await {
-                Some((ep, route)) => match DataPlaneClient::connect(ep).await {
-                    Ok(c) => f(c, route).await,
-                    Err(e) => Err(tonic::Status::unavailable(e.to_string())),
-                },
+                Some((ep, route)) => {
+                    match cheaptable_net::endpoint(&ep, self.cluster.tls.as_deref())
+                        .unwrap()
+                        .connect()
+                        .await
+                    {
+                        Ok(c) => f(DataPlaneClient::new(c), route).await,
+                        Err(e) => Err(tonic::Status::unavailable(e.to_string())),
+                    }
+                }
                 None => Err(tonic::Status::unavailable("no route")),
             };
             match res {

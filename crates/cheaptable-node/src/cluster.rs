@@ -472,6 +472,7 @@ enum Desire {
 fn params(r: &ShardRecord) -> ShardParams {
     ShardParams {
         tenant_id: r.tenant_id.clone(),
+        table_name: r.table_name.clone(),
         table_id: r.table_id.clone(),
         range: ShardRange {
             shard_id: r.shard_id,

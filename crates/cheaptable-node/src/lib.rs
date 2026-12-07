@@ -11,6 +11,7 @@
 //!
 //! TODO(M4): mTLS, REST alongside gRPC, TenantContext auth, WFQ.
 
+pub mod admission;
 pub mod backup;
 pub mod cluster;
 pub mod config;
@@ -20,6 +21,8 @@ pub mod node_control;
 pub mod ops;
 pub mod primary;
 pub mod replication;
+pub mod rest;
+pub mod routing;
 pub mod server;
 pub mod service;
 pub mod shard;

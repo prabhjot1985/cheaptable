@@ -3,16 +3,24 @@
 # region us-east-1.
 #
 #   docker compose up -d                      # etcd + LocalStack only (dev, tests)
-#   docker compose --profile cluster up -d    # + cheaptable-control + 6 nodes
+#   docker compose --profile cluster up -d    # + cheaptable-control + 6 nodes + valkv-apg
 #
 # The cluster profile builds the images from the workspace Dockerfile. Nodes are
 # labelled across 3 simulated AZs (2 each); the controller listens on
-# 127.0.0.1:7300 and nodes on 127.0.0.1:7401-7406. Drive it with cheaptable-ctl:
+# 127.0.0.1:7300, nodes on 127.0.0.1:7401-7406, and the proxy (valkv-apg, etcd
+# mode, plain HTTP) on 127.0.0.1:8080, serving tenant T at T.ct.localhost.
+# Nodes and the controller advertise their compose names: clients on the host
+# go through the proxy. Drive it with cheaptable-ctl:
 #
-#   cargo run -p cheaptable-control --bin cheaptable-ctl -- list-nodes
-#   cargo run -p cheaptable-control --bin cheaptable-ctl -- \
-#     create-table --tenant dev --table events --mode ha --shards 6
-#   cargo run -p cheaptable-control --bin cheaptable-ctl -- drain-node node-1
+#   ctl() { cargo run -q -p cheaptable-control --bin cheaptable-ctl -- "$@"; }
+#   ctl list-nodes
+#   ctl create-tenant dev --max-wcu 1000
+#   KEY=$(ctl create-api-key dev --role tenant-admin)
+#   curl -s http://dev.ct.localhost:8080/v1/tables -H "x-api-key: $KEY" \
+#     -d '{"table_name": "events", "shard_count": 6}'
+#   curl -s -X PUT "http://dev.ct.localhost:8080/v1/tables/events/partitions/p1/entities/r1?mode=upsert" \
+#     -H "x-api-key: $KEY" -d '{"properties": {"n": 1}}'
+#   ctl drain-node node-1
 services:
   etcd-1: &etcd
     image: quay.io/coreos/etcd:v3.5.17
@@ -58,7 +66,11 @@ services:
       CT_CONTROLLER_ID: control-1
       CT_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
       CT_LISTEN: 0.0.0.0:7300
-      CT_ADVERTISE_ADDR: 127.0.0.1:7300
+      CT_ADVERTISE_ADDR: control:7300
+      # Publish tenants, keys and shard maps for the proxy.
+      CT_APG_PREFIX: /cheaptable/apg/v1/
+      CT_APG_BASE_DOMAIN: ct.localhost
+      CT_APG_BASE_DOMAIN_TLS: none
       RUST_LOG: info
     ports: ["7300:7300"]
     depends_on: [etcd-1, etcd-2, etcd-3]
@@ -72,9 +84,8 @@ services:
       CT_AZ: sim-az-a
       CT_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
       CT_LISTEN: 0.0.0.0:7400
-      # Published so that clients on the host can follow the routing table.
-      CT_ADVERTISE_ADDR: 127.0.0.1:7401
-      # Peers replicate over the compose network (the API port serves it).
+      # Published for the proxy and replication peers (the API port serves both).
+      CT_ADVERTISE_ADDR: node-1:7400
       CT_WAL_ADVERTISE_ADDR: node-1:7400
       CT_WAL_DIR: /wal
       CT_S3_BUCKET: cheaptable
@@ -88,21 +99,40 @@ services:
     depends_on: [etcd-1, etcd-2, etcd-3, localstack]
   node-2:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-2, CT_AZ: sim-az-a, CT_ADVERTISE_ADDR: "127.0.0.1:7402", CT_WAL_ADVERTISE_ADDR: "node-2:7400" }
+    environment: { <<: *node-env, CT_NODE_ID: node-2, CT_AZ: sim-az-a, CT_ADVERTISE_ADDR: "node-2:7400", CT_WAL_ADVERTISE_ADDR: "node-2:7400" }
     ports: ["7402:7400"]
   node-3:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-3, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7403", CT_WAL_ADVERTISE_ADDR: "node-3:7400" }
+    environment: { <<: *node-env, CT_NODE_ID: node-3, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "node-3:7400", CT_WAL_ADVERTISE_ADDR: "node-3:7400" }
     ports: ["7403:7400"]
   node-4:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-4, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7404", CT_WAL_ADVERTISE_ADDR: "node-4:7400" }
+    environment: { <<: *node-env, CT_NODE_ID: node-4, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "node-4:7400", CT_WAL_ADVERTISE_ADDR: "node-4:7400" }
     ports: ["7404:7400"]
   node-5:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-5, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7405", CT_WAL_ADVERTISE_ADDR: "node-5:7400" }
+    environment: { <<: *node-env, CT_NODE_ID: node-5, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "node-5:7400", CT_WAL_ADVERTISE_ADDR: "node-5:7400" }
     ports: ["7405:7400"]
   node-6:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-6, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7406", CT_WAL_ADVERTISE_ADDR: "node-6:7400" }
+    environment: { <<: *node-env, CT_NODE_ID: node-6, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "node-6:7400", CT_WAL_ADVERTISE_ADDR: "node-6:7400" }
     ports: ["7406:7400"]
+
+  # ---- the public edge: valkv-apg in etcd mode (spec §7) ----
+  apg:
+    profiles: [cluster]
+    # Needs etcd mode (valkv-apg#17) and percent-decoded path_segment keys.
+    image: ${APG_IMAGE:-docker.io/valkvlabs/valkv-apg:0.1.4}
+    environment:
+      APG_CONFIG_SOURCE: etcd
+      APG_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
+      APG_ETCD_PREFIX: /cheaptable/apg/v1/
+      APG_NODE_ID: apg-1
+      APG_LISTEN_HTTP: 0.0.0.0:8080
+      APG_HTTP_MODE: proxy
+      APG_LISTEN_HTTPS: ""
+      APG_LISTEN_MGMT: 0.0.0.0:9100
+      APG_DATA_DIR: /var/lib/apg
+    tmpfs: [/var/lib/apg:uid=10001]
+    ports: ["8080:8080", "127.0.0.1:9100:9100"]
+    depends_on: [etcd-1, etcd-2, etcd-3, control]

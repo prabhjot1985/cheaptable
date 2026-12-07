@@ -29,7 +29,8 @@ impl ControllerHandle {
         let tasks = vec![
             tokio::spawn(election_loop(Arc::clone(&controller), rx.clone())),
             tokio::spawn(reconcile_loop(Arc::clone(&controller), rx.clone())),
-            tokio::spawn(change_watcher(Arc::clone(&controller), rx)),
+            tokio::spawn(change_watcher(Arc::clone(&controller), rx.clone())),
+            tokio::spawn(crate::apg::apg_loop(Arc::clone(&controller), rx)),
         ];
         Self {
             controller,
@@ -94,6 +95,7 @@ async fn campaign(c: &Controller, stop: &mut watch::Receiver<bool>) -> anyhow::R
         tracing::info!(controller = %cfg.controller_id, key = %fence.key, "elected leader");
         c.leadership().send_replace(Some(fence.clone()));
         c.kick();
+        c.kick_apg();
         let mut check = tokio::time::interval(renew);
         loop {
             tokio::select! {
@@ -160,6 +162,7 @@ async fn change_watcher(c: Arc<Controller>, mut stop: watch::Receiver<bool>) {
                 w.next().await?;
                 if c.is_leader() {
                     c.kick();
+                    c.kick_apg();
                 }
             }
             #[allow(unreachable_code)]

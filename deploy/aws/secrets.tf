@@ -82,3 +82,19 @@ resource "aws_ssm_parameter" "valkvork" {
   type  = "SecureString"
   value = local.valkvork_secrets[each.key]
 }
+
+# ── Workload secrets (Valkvork ssm: references) ─────────────────────────────
+#
+#   <workloads>/apg/secret_key   valkv-apg's APG_SECRET_KEY: seals certificate
+#                                keys and the ACME account in etcd; the same on
+#                                every edge node.
+
+resource "random_bytes" "apg_secret_key" {
+  length = 32
+}
+
+resource "aws_ssm_parameter" "apg_secret_key" {
+  name  = "${local.workloads_ssm}/apg/secret_key"
+  type  = "SecureString"
+  value = random_bytes.apg_secret_key.base64
+}

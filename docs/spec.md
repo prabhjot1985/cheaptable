@@ -197,6 +197,10 @@ All persistent cluster state resides in the 3-node `etcd` Raft cluster under `/c
 
 > **Atomicity Invariant:** Every epoch promotion, shard creation, or table state transition updates `/shards/...` and `/routing/...` in a **single `etcd` `Txn`** guarded by `Compare(ModRevision("/shards/..."))` so `valkv-apg` and `cheaptable-control` never observe split updates.
 
+**As built (M4).**
+* `TenantRecord` holds `tier`, `status` (`ACTIVE` / `SUSPENDED`), `quotas`, `kms_key_arn` and an optional `jwt` identity provider (`issuer`, `jwks_url`, `audiences`, `role_claim`). API keys have their own keys, `/cheaptable/v1/apikeys/<tenant_id>/<key_id>` → `ApiKeyRecord` (`role`, `description`, `key_sha256`, `created_at_ms`, `expires_at_ms`), so revoking one key is one delete.
+* `valkv-apg` does not watch `/cheaptable/v1/`. The controller leader projects tenants, keys, tables and `routing/` into resources in apg's own etcd format under a separate prefix (default `/cheaptable/apg/v1/`, see §7 *As built*). Keeping it apart keeps the controller's snapshots small, and apg needs no CheapTable-specific code.
+
 ### 5.2 Control Plane gRPC & Admin HTTP APIs (`cheaptable-control`)
 
 #### A. Table Management API (External Admin / via `valkv-apg` `/v1/tables`)
@@ -217,6 +221,8 @@ All persistent cluster state resides in the 3-node `etcd` Raft cluster under `/c
 * `CreateApiKey(CreateApiKeyReq { tenant_id, role, description, expires_at }) -> { key_id, plaintext_secret }` *(plaintext returned once; SHA-256/Argon2 hash stored in `etcd`)*
 * `RevokeApiKey(RevokeApiKeyReq { tenant_id, key_id })`
 * `GetTenantUsage(GetTenantUsageReq { tenant_id }) -> TenantUsageStats`
+
+*As built (M4):* gRPC service `cheaptable.v1.TenantAdmin` (`CreateTenant`, `GetTenant`, `ListTenants`, `UpdateTenant` (tier, status, quotas, JWT), `DeleteTenant` (refused while the tenant has tables), `CreateApiKey`, `RevokeApiKey`, `ListApiKeys`), and the matching `cheaptable-ctl` commands. Keys are `ct_live_<16 hex key_id>_<64 hex secret>`; only the SHA-256 of the whole key is stored. `GetTenantUsage` is not built yet.
 
 #### C. Internal Node-to-Control-Plane RPCs (`ControlPlaneInternal`)
 * `RegisterNode(NodeSpec) -> { accepted, lease_ttl_sec, assigned_shards[] }`
@@ -311,6 +317,20 @@ Exposed through `valkv-apg` under `/v1/tables/{table_name}/...` (plus an optiona
 | **Query / Scan** | `GET /v1/tables/{t}/entities?pk={pk}&rk_start=..&rk_end=..&limit=..&cursor=..` | Single-`PK` ordered lexicographical range scan on `RK`. Enforces max `1000` items or `4 MB` per page; returns `x-ct-next-cursor` if truncated. Cross-partition scans are rejected (`400 PartitionKeyRequired`). |
 | **Entity Group Txn** | `POST /v1/tables/{t}/batch` | Atomic ACID batch of `1..=100` operations (`Insert`, `Update`, `Merge`, `Upsert`, `Delete`) all sharing the **same `PartitionKey`**. Rejects mixed `PK`s with `400 CrossPartitionBatchNotSupported`. Any single failure (`409`/`412`/`404`) aborts the entire batch atomically. |
 
+**As built (M4).** The PartitionKey is a path segment, so the proxy can hash it without reading the body:
+
+| Operation | As built |
+| :--- | :--- |
+| Insert | `POST /v1/tables/{t}/partitions/{pk}/entities` `{"RowKey", "properties", "expires_at_ms"?}` |
+| GetEntity | `GET /v1/tables/{t}/partitions/{pk}/entities/{rk}?select=a,b` |
+| Replace / Merge | `PUT` / `PATCH .../entities/{rk}` (`If-Match` honoured) |
+| Upsert | `PUT` / `PATCH .../entities/{rk}?mode=upsert` (replace / merge) |
+| Delete | `DELETE .../entities/{rk}` |
+| Query | `GET /v1/tables/{t}/partitions/{pk}/entities?rk_start=&rk_end=&limit=&cursor=` (`next_cursor` in the body and `x-ct-next-cursor`) |
+| Batch (EGT) | `POST /v1/tables/{t}/partitions/{pk}/batch` `{"operations": [{"op", "RowKey", "properties", "if_match"}]}` |
+
+Path segments are percent-encoded; the node and the proxy hash the decoded bytes. Properties are JSON values, plus `{"$binary": base64}`, `{"$datetime": ms}` and `{"$guid": "..."}`. Errors are `{"code", "message"}` with `x-ct-code`. A refusal at a stale epoch is `503 STALE_EPOCH` with `x-ct-stale-epoch: <epoch to wait for>`. Table management is `POST/GET /v1/tables` and `GET/PATCH/DELETE /v1/tables/{t}` on the controller. gRPC clients send `x-ct-table` and `x-ct-partition-key` metadata so the proxy can route them.
+
 ---
 
 ## 7. Stateless Proxy Integration (`valkv-apg` `etcd` Mode + AWS NLB)
@@ -362,6 +382,14 @@ flowchart LR
    * Multiple `valkv-apg` instances run behind an AWS NLB (TCP `:80` / `:443` passthrough with `APG_TRUSTED_PROXIES` and `APG_TRAFFIC_HEALTH_PATH`).
    * `acme::Coordination::Etcd` stores ACME leader locks, shared `HTTP-01` challenge tokens, and encrypted TLS certificates under `/cheaptable/v1/acme/`, allowing any proxy instance behind the NLB to answer Let's Encrypt callbacks and serve issued certs with zero Postgres dependency.
 
+**As built (M4).** Upstream `valkv-apg` (etcd mode, `#17`) is used unchanged except for one fix: `path_segment` key selectors are percent-decoded (`partition-key-decoding`). There is no CheapTable code in the proxy. The controller leader publishes, and apg applies, plain apg resources (`<prefix>resources/<kind>/<id>`, JSON `{workspace_id, data}`):
+* **One workspace per tenant**, `ct.<tenant>`, reached at `<tenant>.<base_domain>` through the `workspace_base_domains` setting. A tenant's routes, keys and shard maps are visible only on its own host, so another tenant's key is unknown there (`401`). A suspended tenant's workspace is suspended (`403`).
+* **One `shard_map` per `ACTIVE` table** (`name` = table name, `hash: xxh3_64`, shards `<table_id>:<shard_id>` with range, epoch and primary). A table's map is one key, written in the first transaction of a sync, so a failover reaches the proxies at once.
+* **Services `rest` and `grpc`** with `strategy: partition`. The map is named by path segment 3 (REST) or `x-ct-table`, and the key is path segment 5 or `x-ct-partition-key`. apg strips client copies of `x-ct-shard` and `x-ct-epoch` and sets its own. On a `503` (or gRPC `FAILED_PRECONDITION` / `UNAVAILABLE`) carrying `x-ct-stale-epoch: E`, it waits up to `failover_wait_ms` (1 s) for its map to reach `E` and replays the request on the new primary (2 attempts). Passive health checks ignore `503`, so a stale answer does not mark a node down. Service `admin` forwards `/v1/tables` and `cheaptable.v1.Admin` to the leader.
+* **Nodes** check `x-ct-shard` / `x-ct-epoch` against what they host. If the proxy's map is newer, a node waits up to `route_wait` (1 s) for the shard to open, and for a new HA primary to finish replicating its tail. If it knows a newer epoch, it refuses at once with the hint.
+* **Measured** (integration tests, debug build, one machine): the proxy applies a moved shard map 3–5 ms after it is written to etcd. A restart with etcd unreachable serves from fjall in 85–120 ms. 140–170 writes through a primary drain all succeeded.
+* **Certificates:** `base_domain_tls = acme` gives one wildcard by DNS-01 (needs `APG_ACME_DNS_PROVIDER`, cloudflare or webhook; route53 is not built into apg). `http01` gives one `domain` per tenant by HTTP-01, ordered by one proxy at a time through etcd and shared sealed, which needs no DNS access behind the NLB. `none` means TLS ends in front of the proxy.
+
 ---
 
 ## 8. Multi-Tenancy, Auth & Resource Isolation
@@ -389,6 +417,14 @@ flowchart LR
    * `cheaptable-node` enforces **Weighted Fair Queuing (WFQ)** by `tenant_id` ahead of the WAL group-commit queue and the read thread/task pool so one tenant's heavy batch burst cannot starve another tenant's `< 5ms` p50 latency.
    * **Per-Shard / Per-Tenant Memory Caps:** `FoyerCache` admission and SlateDB active MemTable budgets are capped per tenant (`max_memtable_bytes_per_tenant`), triggering early L0 flush for heavy writers rather than exhausting shared node RAM.
 3. **Dedicated Pool Tier (`SHARED` vs `DEDICATED`):** Enterprise tenants with `tier = DEDICATED` are scheduled exclusively onto `cheaptable-node` instances labeled `dedicated_tenant_id = <tenant_id>`, eliminating all hardware sharing.
+
+**As built (M4).**
+* **AuthN at the proxy:** `key_auth` (`x-api-key`, SHA-256 lookup) and, for tenants with a JWT provider, `jwt_auth` (JWKS). The token's `role_claim` (default `ct_role`) names one of the consumers `readonly`, `readwrite` or `admin`. Each route has an `acl` plugin: reads (`GET`, `GetEntity`, `Query`, `GetTable`, `ListTables`) allow all three roles, data writes allow `readwrite` and `admin`, and table management allows only `admin`.
+* **TenantContext:** a `request_transformer` sets `x-ct-tenant: <tenant>` and overwrites any client value. The node refuses (`403`) a shard of another tenant, and the controller takes the tenant for table management from that header, ignoring the request body. `key_id` and `role` are not forwarded yet.
+* **Rate limits:** `rate_limit` per route (`max_rcu` on reads, `max_wcu` on writes, burst 2×), `concurrency_limit` (`max_concurrent_inflight`) and `bandwidth_limit` (`max_bytes_per_sec`), each divided by `proxy_count`. Over the limit the answer is `429`.
+* **WFQ on the node:** at most `max_inflight` (512) data-plane requests run at once. Beyond that they queue per tenant (`x-ct-tenant`) and are let in by start-time fair queueing (cost = 1 + body size / 64 KiB). In the unit test, a tenant flooding the node with 64 concurrent requests left another tenant's p99 under 4× the service time; with FIFO it was 97 ms (about 24×). Node-to-node and controller traffic bypasses it.
+* **Not yet:** per-tenant memtable and FoyerCache caps. `max_memtable_bytes` is stored, but nodes do not enforce it.
+* **Internal mTLS:** with `--tls-ca/--tls-cert/--tls-key`, the node and controller listeners require client certificates from the cluster CA, and controller→node and node→node calls present them. Certificates carry the service name `cheaptable.internal` (`--tls-server-name`), not host names. For apg to reach nodes over mTLS, its `ca_certificate` / `certificate` resources must be in its prefix (`CT_APG_UPSTREAM_*`). Distributing those is not automated yet.
 
 ---
 
@@ -585,6 +621,7 @@ cheaptable/
   * `valkv-apg` cold-starts from `fjall` in `< 200 ms` and converges on `etcd` failover events in `< 50 ms` without dropping in-flight client retries.
   * Fleet Let's Encrypt certificate issuance/renewal succeeds behind AWS NLB across multiple `valkv-apg` instances without Postgres.
   * Cross-tenant isolation verified (auth bypass rejected, noisy-neighbor tenant throttled at `429` in proxy and WFQ-isolated on shared Partition Nodes without degrading tenant B p99 latency).
+* **Status (as built):** cold start, convergence, retries through a primary move, auth bypass, roles, `429` and WFQ are covered by `tests/integration/tests/proxy.rs`, `mtls.rs`, `admin.rs` and `cheaptable-node` `admission` tests, against a real `valkv-apg` (`CT_TEST_APG_BIN`). Fleet ACME behind the NLB is configured (`deploy/aws`, `BASE_DOMAIN_TLS=http01`) but not yet run on AWS staging.
 
 #### M5: Remote Compaction, Observability & Production Benchmarking — MVP (Weeks 15–18)
 * **Tasks:**

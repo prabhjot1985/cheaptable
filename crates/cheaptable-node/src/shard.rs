@@ -106,6 +106,7 @@ fn encode(f: &Frame) -> Bytes {
 /// A shard's identity and settings, for [`Shard::open_ha`].
 struct Parts {
     tenant_id: String,
+    table_name: String,
     table_id: String,
     range: ShardRange,
     epoch: u64,
@@ -115,6 +116,7 @@ struct Parts {
 
 fn spec_parts(
     tenant_id: &str,
+    table_name: &str,
     table_id: &str,
     range: ShardRange,
     epoch: u64,
@@ -123,6 +125,7 @@ fn spec_parts(
 ) -> Parts {
     Parts {
         tenant_id: tenant_id.to_owned(),
+        table_name: table_name.to_owned(),
         table_id: table_id.to_owned(),
         range,
         epoch,
@@ -134,6 +137,7 @@ fn spec_parts(
 /// Everything needed to open one shard.
 pub struct ShardSpec {
     pub tenant_id: String,
+    pub table_name: String,
     pub table_id: String,
     pub range: ShardRange,
     pub epoch: u64,
@@ -172,6 +176,7 @@ pub struct RecoveryInfo {
 
 pub struct Shard {
     pub tenant_id: String,
+    pub table_name: String,
     pub table_id: String,
     pub range: ShardRange,
     pub epoch: u64,
@@ -226,6 +231,7 @@ impl Shard {
             return Self::open_ha(
                 spec_parts(
                     &spec.tenant_id,
+                    &spec.table_name,
                     &spec.table_id,
                     spec.range,
                     spec.epoch,
@@ -267,6 +273,7 @@ impl Shard {
         );
         Ok(Arc::new(Shard {
             tenant_id: spec.tenant_id,
+            table_name: spec.table_name,
             table_id: spec.table_id,
             range: spec.range,
             epoch: spec.epoch,
@@ -353,6 +360,7 @@ impl Shard {
             ?recovery, marker, wal = wal.backend(), "HA primary opened; replicating its tail");
         let shard = Arc::new(Shard {
             tenant_id: p.tenant_id,
+            table_name: p.table_name,
             table_id: p.table_id,
             range: p.range,
             epoch: p.epoch,
@@ -479,6 +487,7 @@ impl Shard {
     pub fn params(&self) -> crate::node::ShardParams {
         crate::node::ShardParams {
             tenant_id: self.tenant_id.clone(),
+            table_name: self.table_name.clone(),
             table_id: self.table_id.clone(),
             range: self.range,
             epoch: self.epoch,

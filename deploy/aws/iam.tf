@@ -7,7 +7,7 @@ locals {
     controller = ["${local.ssm_prefix}/"]
     etcd       = local.agent_ssm
     storage    = local.agent_ssm
-    edge       = local.agent_ssm
+    edge       = concat(local.agent_ssm, ["${local.workloads_ssm}/apg/"])
   }
   agent_ssm = [
     "${local.ssm_prefix}/ca_cert",

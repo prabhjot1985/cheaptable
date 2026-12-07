@@ -36,3 +36,27 @@ CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integratio
   unreachable too the graceful drain writes nothing and reports why, and a forced drain moves
   the shard (SlateDB fences the old node). A release whose move is never committed is served
   again after the hold; a release naming another node is refused
+
+## Through the proxy (M4)
+
+`proxy.rs` runs a real [`valkv-apg`](https://github.com/VALKV-LABS/valkv-apg) process in etcd
+mode against the cluster (the controller publishes its configuration). Set `CT_TEST_APG_BIN` to
+the `valkv-apg` binary (a build with etcd mode and percent-decoded `path_segment` keys); without
+it these tests print a notice and pass. `CT_TEST_APG_LOG=info` adds apg's logs, written to
+`<tmp>/apg.log` (the path is printed).
+
+```sh
+(cd ../valkv-apg && cargo build --bin valkv-apg)   # needs cmake
+CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 \
+CT_TEST_APG_BIN=$PWD/../valkv-apg/target/debug/valkv-apg \
+  cargo test -p cheaptable-integration-tests --test proxy
+```
+
+* `proxy.rs` – M4 exit criteria: tenants, keys and tables through the proxy (REST data and
+  table management); auth bypass refused (no key, unknown key, another tenant's key, a role too
+  weak, a forged `x-ct-tenant`); `429` for a tenant over `max_wcu` while another is unaffected;
+  key revocation and tenant suspension; writes through a primary drain all succeed (the proxy
+  replays on `x-ct-stale-epoch`) and the proxy applies the moved shard map within 50 ms; a
+  restart with etcd down serves from its fjall copy within 200 ms. Runs one test at a time.
+* `mtls.rs` – the cluster over internal mutual TLS (HA writes, a drain, reads); plain text and
+  another CA's certificate refused by nodes and controllers.

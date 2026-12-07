@@ -10,6 +10,8 @@ use tonic::{Code, Status};
 /// | :--- | :--- | :--- | :--- |
 /// | bad request | `INVALID_ARGUMENT` | `InvalidInput` | 400 |
 /// | table missing | `NOT_FOUND` | `TableNotFound` | 404 |
+/// | tenant / API key missing | `NOT_FOUND` | `TenantNotFound` / `ApiKeyNotFound` | 404 |
+/// | tenant exists / has tables | `ALREADY_EXISTS` / `FAILED_PRECONDITION` | `TenantAlreadyExists` / `TenantNotEmpty` | 409 |
 /// | table exists | `ALREADY_EXISTS` | `TableAlreadyExists` / `TableConfigMismatch` | 409 |
 /// | table being deleted / busy | `ABORTED` | `TableDeletingInProgress` / `TableBusy` | 409 |
 /// | quota | `PERMISSION_DENIED` | `QuotaExceeded` | 403 |
@@ -38,6 +40,14 @@ pub enum ControlError {
     ProvisioningFailed(String),
     #[error("node {0} not found")]
     NodeNotFound(String),
+    #[error("tenant {0} not found")]
+    TenantNotFound(String),
+    #[error("tenant {0} already exists")]
+    TenantAlreadyExists(String),
+    #[error("{0}")]
+    TenantNotEmpty(String),
+    #[error("API key {0} not found")]
+    ApiKeyNotFound(String),
     #[error("this controller is not the leader")]
     NotLeader { leader_endpoint: Option<String> },
     #[error("{0}")]
@@ -66,6 +76,14 @@ impl ControlError {
             ControlError::Invalid(_) => status(Code::InvalidArgument, "InvalidInput", msg),
             ControlError::TableNotFound(_) => status(Code::NotFound, "TableNotFound", msg),
             ControlError::NodeNotFound(_) => status(Code::NotFound, "NodeNotFound", msg),
+            ControlError::TenantNotFound(_) => status(Code::NotFound, "TenantNotFound", msg),
+            ControlError::ApiKeyNotFound(_) => status(Code::NotFound, "ApiKeyNotFound", msg),
+            ControlError::TenantAlreadyExists(_) => {
+                status(Code::AlreadyExists, "TenantAlreadyExists", msg)
+            }
+            ControlError::TenantNotEmpty(_) => {
+                status(Code::FailedPrecondition, "TenantNotEmpty", msg)
+            }
             ControlError::TableAlreadyExists(_) => {
                 status(Code::AlreadyExists, "TableAlreadyExists", msg)
             }

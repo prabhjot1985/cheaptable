@@ -404,7 +404,7 @@ impl Replicator {
         let Some(addr) = self.peers_dir.get(peer) else {
             return End::Retry(format!("no address for {peer}"));
         };
-        let ch = match tonic::transport::Endpoint::from_shared(format!("http://{addr}")) {
+        let ch = match self.peers_dir.endpoint(&addr) {
             Ok(e) => e,
             Err(e) => return End::Retry(e.to_string()),
         }

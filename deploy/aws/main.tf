@@ -32,7 +32,9 @@ locals {
   azs        = slice(data.aws_availability_zones.available.names, 0, var.az_count)
   ami_id     = var.ami_id != "" ? var.ami_id : nonsensitive(data.aws_ssm_parameter.ubuntu[0].value)
   ssm_prefix = "/cheaptable/${var.cell_id}/valkvork"
-  zone_name  = "${var.cell_id}.cheaptable.internal"
+  # Secrets the workloads read through Valkvork's ssm: references.
+  workloads_ssm = "/cheaptable/${var.cell_id}/workloads"
+  zone_name     = "${var.cell_id}.cheaptable.internal"
   # Fixed, so controlplane.<zone> is known before any node boots.
   controller_ip = cidrhost(aws_subnet.public[0].cidr_block, 10)
 
