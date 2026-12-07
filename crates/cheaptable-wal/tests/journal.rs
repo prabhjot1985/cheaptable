@@ -426,8 +426,9 @@ async fn backup_sink_appends_raw_frames() {
             got: 103
         })
     ));
+    // A frame from a later epoch than the stream's.
     assert!(matches!(
-        wal.append_raw(4, 102, encoded(3, 102, "b")).await,
+        wal.append_raw(3, 102, encoded(4, 102, "b")).await,
         Err(WalError::FrameMismatch { .. })
     ));
     let mut bad = BytesMut::from(&encoded(3, 102, "b")[..]);
@@ -442,10 +443,22 @@ async fn backup_sink_appends_raw_frames() {
     ));
     wal.append_raw(3, 102, encoded(3, 102, "b")).await.unwrap();
     assert_eq!(wal.durable_position(), Position { epoch: 3, lsn: 102 });
+    // A new primary (epoch 4) re-sends its predecessor's frames as they are,
+    // but a frame's epoch never goes back in the log.
+    assert!(matches!(
+        wal.append_raw(4, 103, encoded(2, 103, "x")).await,
+        Err(WalError::FrameMismatch { .. })
+    ));
+    wal.append_raw(4, 103, encoded(3, 103, "c")).await.unwrap();
+    assert_eq!(wal.durable_position(), Position { epoch: 3, lsn: 103 });
+    assert!(matches!(
+        wal.append_raw(3, 104, encoded(3, 104, "d")).await,
+        Err(WalError::StaleEpoch { .. })
+    ));
     wal.close().await.unwrap();
 
     let (_, rec) = Wal::open(d.path(), cfg(), 100).await.unwrap();
-    assert_eq!(lsns(&rec.frames), vec![101, 102]);
+    assert_eq!(lsns(&rec.frames), vec![101, 102, 103]);
     // Raw frames are stored byte-for-byte, timestamps included.
     assert_eq!(rec.frames[1].header.timestamp_ms, 1_700_000_000_102);
     assert_eq!(rec.frames[1].payload, Bytes::from("b"));
@@ -575,4 +588,112 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tail_reader_follows_a_live_journal_across_segments() {
+    let d = tempfile::tempdir().unwrap();
+    let (wal, _) = Wal::open(d.path(), cfg(), 0).await.unwrap();
+    // Mixed sizes so frames share blocks, pad to blocks, and rotate segments.
+    for lsn in 1..=60u64 {
+        let len = if lsn % 7 == 0 { 3000 } else { 200 };
+        assert_eq!(
+            wal.append(1, FrameFlags::default(), payload(lsn, len))
+                .await
+                .unwrap(),
+            lsn
+        );
+    }
+    assert!(wal.stats().rotations >= 2);
+    let len_of = |lsn: u64| if lsn % 7 == 0 { 3000 } else { 200 };
+
+    // From the start, in small batches, up to the durable end.
+    let mut r = wal.reader(1);
+    let mut got = vec![];
+    loop {
+        let batch = r.read(wal.durable_position().lsn, 2000).unwrap();
+        if batch.is_empty() {
+            break;
+        }
+        got.extend(batch);
+    }
+    assert_eq!(lsns(&got), (1..=60).collect::<Vec<_>>());
+    for f in &got {
+        assert_eq!(f.payload, payload(f.header.lsn, len_of(f.header.lsn)));
+    }
+    assert_eq!(r.next_lsn(), 61);
+
+    // From the middle of a segment; then the journal grows and the reader follows.
+    let mut r = wal.reader(33);
+    assert_eq!(
+        lsns(&r.read(40, usize::MAX).unwrap()),
+        (33..=40).collect::<Vec<_>>()
+    );
+    for lsn in 61..=80u64 {
+        wal.append(1, FrameFlags::default(), payload(lsn, 200))
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        lsns(&r.read(wal.durable_position().lsn, usize::MAX).unwrap()),
+        (41..=80).collect::<Vec<_>>()
+    );
+    assert!(r.read(80, usize::MAX).unwrap().is_empty());
+
+    // Reclaimed frames can no longer be read.
+    let reclaimed = wal.truncate(50).await.unwrap();
+    assert!(reclaimed > 1);
+    assert!(matches!(
+        wal.reader(1).read(80, usize::MAX),
+        Err(WalError::MissingLsn { .. })
+    ));
+    assert_eq!(
+        lsns(&wal.reader(reclaimed + 1).read(80, usize::MAX).unwrap())[0],
+        reclaimed + 1
+    );
+    wal.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sink_open_keeps_a_truncated_log() {
+    let d = tempfile::tempdir().unwrap();
+    let (wal, _) = Wal::open_sink(d.path(), cfg()).await.unwrap();
+    for lsn in 1..=40u64 {
+        wal.append_raw(2, lsn, encoded(2, lsn, "x")).await.unwrap();
+    }
+    let reclaimed = wal.truncate(30).await.unwrap();
+    assert!(reclaimed > 0);
+    wal.close().await.unwrap();
+
+    // A plain open from 0 refuses (frames 1.. are gone); a sink open keeps
+    // what is there.
+    assert!(Wal::open(d.path(), cfg(), 0).await.is_err());
+    let (wal, rec) = Wal::open_sink(d.path(), cfg()).await.unwrap();
+    assert_eq!(rec.last, Position { epoch: 2, lsn: 40 });
+    assert_eq!(rec.frames.first().unwrap().header.lsn, reclaimed + 1);
+    assert_eq!(wal.durable_position(), Position { epoch: 2, lsn: 40 });
+    wal.append_raw(2, 41, encoded(2, 41, "y")).await.unwrap();
+    wal.close().await.unwrap();
+
+    // An empty directory starts at LSN 1.
+    let e = tempfile::tempdir().unwrap();
+    let (wal, rec) = Wal::open_sink(e.path(), cfg()).await.unwrap();
+    assert_eq!(rec.next_lsn, 1);
+    wal.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sync_delay_slows_every_flush() {
+    let d = tempfile::tempdir().unwrap();
+    let c = cfg();
+    let (wal, _) = Wal::open(d.path(), c.clone(), 0).await.unwrap();
+    c.sync_delay.set(Duration::from_millis(50));
+    let t = std::time::Instant::now();
+    append_n(&wal, 1, 1..=3, 10).await;
+    assert!(t.elapsed() >= Duration::from_millis(150));
+    c.sync_delay.set(Duration::ZERO);
+    let t = std::time::Instant::now();
+    append_n(&wal, 1, 4..=6, 10).await;
+    assert!(t.elapsed() < Duration::from_millis(150));
+    wal.close().await.unwrap();
 }

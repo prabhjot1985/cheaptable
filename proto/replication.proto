@@ -1,13 +1,44 @@
 syntax = "proto3";
 package cheaptable.v1;
 
-// Primary <-> Backup WAL replication (spec §10.3).
+// Primary <-> Backup WAL replication and failover fencing (spec §10.3, §5.3).
 service Replication {
-  rpc ReplicateBatch(stream ReplicateFrame) returns (stream ReplicateAck);
+  // Primary -> backup, one stream per (shard, backup). The first request is
+  // `open`; the backup answers with the last frame of its log. The primary then
+  // either resumes after that frame (its own log holds the same frame) or sends
+  // `reset`, and streams frames from there. Every ack carries the backup's
+  // fsynced LSN; heartbeats are echoed so the primary knows its epoch is still
+  // current (read lease). A backup fenced at a higher epoch ends the stream with
+  // FAILED_PRECONDITION / `x-ct-code: STALE_EPOCH`.
+  rpc ReplicateBatch(stream ReplicateRequest) returns (stream ReplicateAck);
+  // S3 holds everything up to `flushed_lsn`: the backup may reclaim it.
   rpc TruncateWal(TruncateWalRequest) returns (TruncateWalResponse);
+  // Controller -> every member of a shard in FENCING: reject anything below
+  // `new_epoch` from now on (a primary stops serving), and report the last
+  // frame of the local log.
   rpc FenceAndQueryTail(FenceRequest) returns (FenceResponse);
+  // Frames of the local log from `from_lsn` up to the durable end.
   rpc StreamWalTail(StreamWalTailRequest) returns (stream ReplicateFrame);
 }
+
+message ReplicateOpen {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  // The primary's epoch. Frames carry the epoch they were written at (at
+  // most this one): a new primary re-sends its predecessors' frames as is.
+  uint64 epoch = 3;
+  string primary_node_id = 4;
+  // The backup the primary means (address reuse).
+  string backup_node_id = 5;
+}
+
+// Discard the whole local log; the next frame has LSN `start_lsn`. Everything
+// below it is in S3.
+message ReplicateReset { uint64 start_lsn = 1; }
+
+message ReplicateHeartbeat { uint64 id = 1; }
+
+message ReplicateTruncate { uint64 flushed_lsn = 1; }
 
 message ReplicateFrame {
   string table_id = 1;
@@ -17,15 +48,37 @@ message ReplicateFrame {
   bytes frame = 5; // raw CTWL frame bytes incl. header + CRCs
 }
 
+message ReplicateRequest {
+  oneof msg {
+    ReplicateOpen open = 1;
+    ReplicateReset reset = 2;
+    ReplicateFrame frame = 3;
+    ReplicateHeartbeat heartbeat = 4;
+    ReplicateTruncate truncate = 5;
+  }
+}
+
 message ReplicateAck {
   uint64 epoch = 1;
+  // Every frame up to here is fdatasync'ed on the backup and matches the
+  // primary's log.
   uint64 fsynced_lsn = 2;
+  // Epoch of the frame at `fsynced_lsn` (answer to `open`).
+  uint64 last_epoch = 3;
+  // The latest heartbeat the backup received before sending this ack.
+  uint64 heartbeat_id = 4;
 }
 
 message TruncateWalRequest { string table_id = 1; uint32 shard_id = 2; uint64 epoch = 3; uint64 flushed_lsn = 4; }
 message TruncateWalResponse { uint64 truncated_lsn = 1; }
 
-message FenceRequest { string table_id = 1; uint32 shard_id = 2; uint64 new_epoch = 3; }
+message FenceRequest {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  uint64 new_epoch = 3;
+  // The node the caller means; a node with another id refuses (address reuse).
+  string node_id = 4;
+}
 message FenceResponse { uint64 last_epoch = 1; uint64 last_fsynced_lsn = 2; }
 
 message StreamWalTailRequest { string table_id = 1; uint32 shard_id = 2; uint64 epoch = 3; uint64 from_lsn = 4; }

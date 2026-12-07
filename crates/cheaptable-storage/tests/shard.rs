@@ -415,3 +415,82 @@ async fn s3_compatible_roundtrip() {
     assert!(s.get("p", "r", NOW).await.unwrap().is_some());
     s.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn epoch_claims_fence_stale_owners_for_good() {
+    let os = mem();
+    let at = |e: u64| store(&os, config()).with_epoch(e);
+
+    // An HA primary learns whether its epoch was ever opened.
+    let first = at(1);
+    assert!(first.claim_new().await.unwrap());
+    assert!(!at(1).claim_new().await.unwrap());
+    first
+        .apply(pos(1), &[put("p", "a", value(1, &[]))])
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+    assert_eq!(first.max_claim().await.unwrap(), 1);
+
+    // A newer owner fences it, and its writes fail for good.
+    let new = at(2);
+    assert_eq!(new.open().await.unwrap(), pos(1));
+    // (A flush only reaches the manifest with something to write.)
+    let _ = first.apply(pos(2), &[put("p", "z", value(1, &[]))]).await;
+    let err = first.flush().await.unwrap_err();
+    assert!(matches!(err, StorageError::Fenced), "{err:?}");
+    assert_eq!(first.state().await, ShardState::Fenced);
+
+    // A stale owner (e.g. its shard was parked) cannot reopen: it would fence
+    // the new owner. Nor does it leave a newer claim behind.
+    let zombie = at(1);
+    let err = zombie.open().await.unwrap_err();
+    assert!(matches!(err, StorageError::Fenced), "{err:?}");
+    assert_eq!(zombie.state().await, ShardState::Fenced);
+    assert!(new.get("p", "a", NOW).await.unwrap().is_some());
+    new.apply(pos(2), &[put("p", "b", value(1, &[]))])
+        .await
+        .unwrap();
+    new.flush().await.unwrap();
+    // Older claims are pruned once the new owner opened.
+    assert_eq!(new.max_claim().await.unwrap(), 2);
+    new.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn owner_fenced_by_a_stale_writer_is_superseded_and_reopens() {
+    let os = mem();
+    let owner = store(&os, config()).with_epoch(3);
+    owner
+        .apply(pos(1), &[put("p", "a", value(1, &[]))])
+        .await
+        .unwrap();
+    owner.flush().await.unwrap();
+
+    // A writer that slipped in without a newer claim (here: claims off).
+    let stale = store(&os, config());
+    stale.open().await.unwrap();
+
+    // The owner is fenced in SlateDB, but still holds the highest claim.
+    let _ = owner.apply(pos(2), &[put("p", "z", value(1, &[]))]).await;
+    let err = owner.flush().await.unwrap_err();
+    assert!(matches!(err, StorageError::Superseded), "{err:?}");
+    assert!(owner.is_superseded());
+    assert_ne!(owner.state().await, ShardState::Fenced);
+    assert!(matches!(
+        owner.get("p", "a", NOW).await.unwrap_err(),
+        StorageError::Superseded
+    ));
+
+    // Reopening at the same epoch takes the shard back.
+    let again = store(&os, config()).with_epoch(3);
+    assert_eq!(again.open().await.unwrap(), pos(1));
+    again
+        .apply(pos(2), &[put("p", "b", value(1, &[]))])
+        .await
+        .unwrap();
+    again.flush().await.unwrap();
+    let _ = stale.apply(pos(2), &[put("p", "z", value(1, &[]))]).await;
+    assert!(matches!(stale.flush().await, Err(StorageError::Fenced)));
+    again.close().await.unwrap();
+}

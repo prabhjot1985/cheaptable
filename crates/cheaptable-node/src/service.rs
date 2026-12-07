@@ -49,6 +49,9 @@ impl DataPlaneService {
         route: Option<&ShardRoute>,
     ) -> Result<Arc<Shard>, Status> {
         let route = route.ok_or_else(|| invalid("route is required"))?;
+        if self.node.is_killed() {
+            return Err(Status::unavailable("node is down"));
+        }
         let Some(shard) = self.node.shard(&route.table_id, route.shard_id) else {
             return Err(to_status(NodeError::StaleEpoch { current: 0 }));
         };
@@ -78,10 +81,16 @@ impl DataPlaneService {
         let shard = self.route(tenant, route)?;
         // Run in its own task: once a frame is queued it must be applied even if the
         // client goes away, or later writes would wait on the LSN forever.
-        tokio::spawn(async move { shard.write(ops, egt).await })
-            .await
-            .map_err(|e| Status::internal(format!("write task failed: {e}")))?
-            .map_err(to_status)
+        let task = tokio::spawn(async move { shard.write(ops, egt).await });
+        match tokio::time::timeout(self.node.options().write_timeout, task).await {
+            Ok(r) => r
+                .map_err(|e| Status::internal(format!("write task failed: {e}")))?
+                .map_err(to_status),
+            // An HA write waiting for a backup: it may still be applied.
+            Err(_) => Err(to_status(NodeError::Unavailable(
+                "write not acknowledged in time; its outcome is unknown".into(),
+            ))),
+        }
     }
 
     async fn write_one(
@@ -435,7 +444,9 @@ pub fn to_status(e: NodeError) -> Status {
         }
         NodeError::WrongShard { .. } => status(Code::FailedPrecondition, "WRONG_SHARD", msg),
         NodeError::PermissionDenied => status(Code::PermissionDenied, "AuthorizationFailure", msg),
-        NodeError::Unavailable(_) => status(Code::Unavailable, "ShardUnavailable", msg),
+        NodeError::Unavailable(_) | NodeError::NeedsEpoch { .. } => {
+            status(Code::Unavailable, "ShardUnavailable", msg)
+        }
         NodeError::Storage(cheaptable_storage::StorageError::Core(c)) => invalid(c.to_string()),
         NodeError::Storage(cheaptable_storage::StorageError::Fenced) => {
             status(Code::FailedPrecondition, "STALE_EPOCH", msg)

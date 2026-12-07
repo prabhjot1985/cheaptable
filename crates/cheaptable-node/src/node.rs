@@ -1,9 +1,15 @@
 //! The set of shards a node hosts. Static mode opens them from a
 //! [`StaticConfig`] at start; cluster mode ([`crate::cluster`]) opens and closes
 //! them as the control plane assigns them.
+//!
+//! A shard is hosted at most one way at a time: as a [`Shard`] (Non-HA owner
+//! or HA primary) or as a [`BackupShard`] (HA backup, WAL only). Both use the
+//! shard's one WAL directory, so a backup becomes the primary (and back) by
+//! closing one and opening the other, under the shard's transition lock.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -14,9 +20,11 @@ use slatedb::db_cache::DbCache;
 use slatedb::object_store::ObjectStore;
 use tokio::task::JoinHandle;
 
+use crate::backup::BackupShard;
 use crate::config::{StaticConfig, WalSync};
 use crate::error::{NodeError, Result};
-use crate::shard::{Shard, ShardSpec};
+use crate::replication::{PeerDirectory, ReplConfig};
+use crate::shard::{HaSpec, Shard, ShardSpec};
 
 #[derive(Clone)]
 pub struct NodeOptions {
@@ -26,6 +34,11 @@ pub struct NodeOptions {
     pub store_config: ShardStoreConfig,
     /// How often [`Shard::maintain`] runs (WAL truncation, idle parking).
     pub maintenance_interval: Duration,
+    /// HA replication (primary fan-out, read lease).
+    pub repl: ReplConfig,
+    /// A client write gets `UNAVAILABLE` (outcome unknown) after this long;
+    /// the write itself carries on.
+    pub write_timeout: Duration,
 }
 
 impl NodeOptions {
@@ -35,6 +48,8 @@ impl NodeOptions {
             wal_config: WalConfig::default(),
             store_config: ShardStoreConfig::default(),
             maintenance_interval: Duration::from_secs(1),
+            repl: ReplConfig::default(),
+            write_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -50,12 +65,19 @@ pub struct ShardParams {
     pub default_ttl_ms: u64,
     /// Overrides the node's idle-park timeout.
     pub idle_park_after: Option<Duration>,
+    /// HA primary: its backups. `None`: Non-HA owner.
+    pub replicas: Option<Vec<String>>,
 }
 
 type ShardKey = (String, u32);
 
 pub struct Node {
     shards: RwLock<HashMap<ShardKey, Arc<Shard>>>,
+    backups: RwLock<HashMap<ShardKey, Arc<BackupShard>>>,
+    /// Serializes opening / closing / fencing each shard.
+    transitions: Mutex<HashMap<ShardKey, Arc<tokio::sync::Mutex<()>>>>,
+    peers: Arc<PeerDirectory>,
+    killed: AtomicBool,
     object_store: Arc<dyn ObjectStore>,
     cache: Option<Arc<dyn DbCache>>,
     opts: NodeOptions,
@@ -95,6 +117,10 @@ impl Node {
         let every = opts.maintenance_interval;
         let node = Arc::new(Node {
             shards: RwLock::new(HashMap::new()),
+            backups: RwLock::new(HashMap::new()),
+            transitions: Mutex::new(HashMap::new()),
+            peers: Arc::new(PeerDirectory::default()),
+            killed: AtomicBool::new(false),
             object_store,
             cache,
             opts,
@@ -130,6 +156,7 @@ impl Node {
                     sync: t.wal_sync,
                     default_ttl_ms: t.default_ttl_ms(),
                     idle_park_after: t.idle_park_after(),
+                    replicas: None,
                 };
                 node.open_shard(params)
                     .await
@@ -146,6 +173,55 @@ impl Node {
 
     pub fn node_id(&self) -> Option<&str> {
         self.node_id.get().map(String::as_str)
+    }
+
+    /// Replication addresses of other nodes (cluster mode fills it).
+    pub fn peers(&self) -> &Arc<PeerDirectory> {
+        &self.peers
+    }
+
+    async fn lock_key(&self, key: &ShardKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let m = Arc::clone(
+            self.transitions
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default(),
+        );
+        m.lock_owned().await
+    }
+
+    /// Crash simulation (tests): stop serving, replicating and acknowledging
+    /// at once; nothing is flushed. RPCs fail `UNAVAILABLE` from now on.
+    pub async fn kill(&self) {
+        self.killed.store(true, Ordering::Release);
+        if let Some(h) = self.maintenance.lock().unwrap().take() {
+            h.abort();
+        }
+        let shards: Vec<_> = self
+            .shards
+            .write()
+            .unwrap()
+            .drain()
+            .map(|(_, s)| s)
+            .collect();
+        for s in &shards {
+            s.kill();
+        }
+        let backups: Vec<_> = self
+            .backups
+            .write()
+            .unwrap()
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        for b in backups {
+            let _ = b.close().await;
+        }
+    }
+
+    pub fn is_killed(&self) -> bool {
+        self.killed.load(Ordering::Acquire)
     }
 
     /// The lowest epoch the shard may be opened at, if it was released.
@@ -265,6 +341,10 @@ impl Node {
     /// serving it. Fails if the node already hosts it.
     pub async fn open_shard(&self, p: ShardParams) -> Result<Arc<Shard>> {
         let key = (p.table_id.clone(), p.range.shard_id);
+        let _t = self.lock_key(&key).await;
+        if self.is_killed() {
+            return Err(NodeError::Unavailable("node is down".into()));
+        }
         if self.below_floor(&key, p.epoch) {
             return Err(released_err(&key, p.epoch));
         }
@@ -278,12 +358,30 @@ impl Node {
         if let Some(d) = p.idle_park_after {
             store_config.idle_park_after = d;
         }
+        // Promotion: the backup's journal becomes the primary's.
+        let backup = self.backups.write().unwrap().remove(&key);
+        if let Some(b) = backup {
+            b.close().await?;
+        }
         let store = ShardStore::new(
             Arc::clone(&self.object_store),
             shard_prefix(&p.tenant_id, &p.table_id, p.range.shard_id),
             self.cache.clone(),
             store_config,
-        );
+        )
+        .with_epoch(p.epoch);
+        let ha = match p.replicas {
+            Some(replicas) => Some(HaSpec {
+                node_id: self
+                    .node_id()
+                    .ok_or_else(|| NodeError::Unavailable("HA needs cluster mode".into()))?
+                    .to_owned(),
+                replicas,
+                peers: Arc::clone(&self.peers),
+                config: self.opts.repl.clone(),
+            }),
+            None => None,
+        };
         let spec = ShardSpec {
             tenant_id: p.tenant_id,
             table_id: p.table_id,
@@ -293,6 +391,7 @@ impl Node {
             default_ttl_ms: p.default_ttl_ms,
             wal_dir: self.wal_dir(&key.0, key.1),
             wal_config: self.opts.wal_config.clone(),
+            ha,
         };
         let shard = Shard::open(spec, store).await?;
         let (inserted, released) = {
@@ -323,12 +422,98 @@ impl Node {
     /// Stops serving a shard, then closes it: waits for in-flight writes, flushes
     /// to S3, truncates the WAL. `None` if the node does not host it.
     pub async fn close_shard(&self, table_id: &str, shard_id: u32) -> Option<Result<()>> {
-        let shard = self
-            .shards
+        let key = (table_id.to_owned(), shard_id);
+        let _t = self.lock_key(&key).await;
+        let shard = self.shards.write().unwrap().remove(&key)?;
+        Some(shard.close().await)
+    }
+
+    pub fn backup(&self, table_id: &str, shard_id: u32) -> Option<Arc<BackupShard>> {
+        self.backups
+            .read()
+            .unwrap()
+            .get(&(table_id.to_owned(), shard_id))
+            .cloned()
+    }
+
+    /// Every shard this node is a backup of.
+    pub fn backups(&self) -> Vec<Arc<BackupShard>> {
+        self.backups.read().unwrap().values().cloned().collect()
+    }
+
+    /// Hosts the shard as an HA backup (WAL only), accepting `epoch`. The node
+    /// must not host it as a primary; an existing backup is kept.
+    pub async fn open_backup(
+        &self,
+        table_id: &str,
+        shard_id: u32,
+        epoch: u64,
+    ) -> Result<Arc<BackupShard>> {
+        let key = (table_id.to_owned(), shard_id);
+        let _t = self.lock_key(&key).await;
+        self.open_backup_locked(&key, epoch).await
+    }
+
+    async fn open_backup_locked(&self, key: &ShardKey, epoch: u64) -> Result<Arc<BackupShard>> {
+        if self.is_killed() {
+            return Err(NodeError::Unavailable("node is down".into()));
+        }
+        if self.shards.read().unwrap().contains_key(key) {
+            return Err(NodeError::Unavailable(format!(
+                "shard {}/{} is open as a primary",
+                key.0, key.1
+            )));
+        }
+        if let Some(b) = self.backup(&key.0, key.1) {
+            if epoch > b.accepted_epoch() {
+                b.fence(epoch).await?;
+            }
+            return Ok(b);
+        }
+        let b = BackupShard::open(
+            &key.0,
+            key.1,
+            self.wal_dir(&key.0, key.1),
+            self.opts.wal_config.clone(),
+            epoch,
+        )
+        .await?;
+        self.backups
             .write()
             .unwrap()
-            .remove(&(table_id.to_owned(), shard_id))?;
-        Some(shard.close().await)
+            .insert(key.clone(), Arc::clone(&b));
+        Ok(b)
+    }
+
+    /// Stops being a backup of the shard (its WAL stays on disk).
+    pub async fn close_backup(&self, table_id: &str, shard_id: u32) -> Option<Result<()>> {
+        let key = (table_id.to_owned(), shard_id);
+        let _t = self.lock_key(&key).await;
+        let b = self.backups.write().unwrap().remove(&key)?;
+        Some(b.close().await)
+    }
+
+    /// Failover (`FenceAndQueryTail`): from now on nothing below `new_epoch`
+    /// is accepted for the shard here; returns the last durable frame of the
+    /// local log. A primary stops serving; a node holding only the WAL
+    /// directory (or nothing) opens it as a backup.
+    pub async fn fence_shard(
+        &self,
+        table_id: &str,
+        shard_id: u32,
+        new_epoch: u64,
+    ) -> Result<cheaptable_wal::Position> {
+        let key = (table_id.to_owned(), shard_id);
+        let _t = self.lock_key(&key).await;
+        let primary = self.shard(table_id, shard_id);
+        if let Some(sh) = primary {
+            if sh.epoch >= new_epoch {
+                return Err(NodeError::StaleEpoch { current: sh.epoch });
+            }
+            return sh.fence(new_epoch).await;
+        }
+        let b = self.open_backup_locked(&key, new_epoch).await?;
+        b.fence(new_epoch).await
     }
 
     /// Deletes a shard's local WAL directory (the node no longer owns the shard).
@@ -413,6 +598,16 @@ impl Node {
             .drain()
             .map(|(_, s)| s)
             .collect();
+        let backups: Vec<_> = self
+            .backups
+            .write()
+            .unwrap()
+            .drain()
+            .map(|(_, b)| b)
+            .collect();
+        for b in backups {
+            let _ = b.close().await;
+        }
         let mut first_err = None;
         for s in shards {
             if let Err(e) = s.close().await {
@@ -460,6 +655,7 @@ mod tests {
             sync: WalSync::Fsync,
             default_ttl_ms: 0,
             idle_park_after: None,
+            replicas: None,
         }
     }
 

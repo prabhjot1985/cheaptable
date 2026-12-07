@@ -18,13 +18,17 @@ pub enum NodeError {
     /// shutting down. Clients refresh their route.
     #[error("shard closed (epoch {current})")]
     ShardClosed { current: u64 },
+    /// An HA primary already opened at this epoch: it may not write new frames
+    /// at it. The controller moves the shard to a new epoch.
+    #[error("HA primary already opened at epoch {epoch}; needs a new epoch")]
+    NeedsEpoch { epoch: u64 },
     /// The PartitionKey does not hash into the routed shard.
     #[error("PartitionKey does not belong to shard {shard_id}")]
     WrongShard { shard_id: u32 },
     #[error("tenant may not access this table")]
     PermissionDenied,
     /// The shard hit a WAL or storage failure and accepts no more requests until
-    /// it is reopened (process restart in M1).
+    /// it is reopened; or an HA primary cannot reach a backup.
     #[error("shard unavailable: {0}")]
     Unavailable(String),
     #[error("storage: {0}")]

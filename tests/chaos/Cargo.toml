@@ -1,0 +1,17 @@
+[package]
+name = "cheaptable-chaos"
+description = "Chaos harness: seeded fault schedules against an in-process HA cluster, checked for lost acknowledged writes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cheaptable-integration-tests = { path = "../integration" }
+cheaptable-control.workspace = true
+cheaptable-core.workspace = true
+cheaptable-meta.workspace = true
+cheaptable-proto.workspace = true
+tokio.workspace = true
+tonic.workspace = true

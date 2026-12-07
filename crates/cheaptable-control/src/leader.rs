@@ -54,7 +54,8 @@ async fn election_loop(c: Arc<Controller>, mut stop: watch::Receiver<bool>) {
             c.leadership().send_replace(None);
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                _ = stop.changed() => {}
+                // The handle is gone (dropped without shutdown): stop.
+                r = stop.changed() => if r.is_err() { return; },
             }
         }
     }

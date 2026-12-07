@@ -21,6 +21,19 @@
 //! # Parking
 //! An idle shard's `Db` is closed (flushing its MemTable to S3) by
 //! [`ShardStore::maybe_park`] and reopened lazily by the next read or write (FR-3.7).
+//!
+//! # Epoch claims (FR-3.3, FR-4.2)
+//! Opening a SlateDB writer fences every earlier one, whatever shard epoch it
+//! runs at: on its own, a stale owner reopening a parked shard would fence the
+//! new owner. So a store opened [`with_epoch`](ShardStore::with_epoch) first
+//! records `claims/<epoch>` under the shard prefix (create-only, like
+//! SlateDB's manifests) and refuses to open while a higher claim exists, and
+//! checks again once open (closing again if it lost a race). A writer fenced
+//! by SlateDB is permanently [`StorageError::Fenced`] only if a higher claim
+//! exists; fenced by a stale writer that slipped in, it reports
+//! [`StorageError::Superseded`] and the caller reopens (replaying its WAL).
+//! [`ShardStore::claim_new`] tells an HA primary whether its epoch was ever
+//! opened before.
 
 use std::ops::Bound;
 use std::sync::Arc;
@@ -32,7 +45,8 @@ use cheaptable_core::merge::{MergeOperand, encode_ops, resolve};
 use cheaptable_core::value::{StoredValue, encode_value};
 use slatedb::config::{DurabilityLevel, ReadOptions, Settings, WriteOptions};
 use slatedb::db_cache::DbCache;
-use slatedb::object_store::ObjectStore;
+use slatedb::object_store::path::Path as ObjectPath;
+use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
 use slatedb::{Db, WriteBatch};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use tokio::task::JoinHandle;
@@ -142,6 +156,9 @@ pub enum ShardState {
     Fenced,
 }
 
+/// Width of the epoch in claim object names, so they list in epoch order.
+const CLAIM_DIGITS: usize = 20;
+
 struct Open {
     db: Db,
     /// Last applied position; the lock also serialises applies into LSN order.
@@ -157,6 +174,10 @@ pub struct ShardStore {
     config: ShardStoreConfig,
     inner: RwLock<Option<Open>>,
     fenced: AtomicBool,
+    /// Fenced by a writer that holds no higher claim; reopen to recover.
+    superseded: AtomicBool,
+    /// Shard epoch this store writes at; 0 = no claims (tests, tools).
+    epoch: u64,
     clock: Instant,
     last_access_ms: AtomicU64,
     /// Clock ms of the oldest write not yet flushed by the age flusher; 0 = clean.
@@ -178,18 +199,125 @@ impl ShardStore {
             config,
             inner: RwLock::new(None),
             fenced: AtomicBool::new(false),
+            superseded: AtomicBool::new(false),
+            epoch: 0,
             clock: Instant::now(),
             last_access_ms: AtomicU64::new(0),
             dirty_since_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
+    /// Writes at shard epoch `epoch`, fenced by epoch claims (module docs).
+    pub fn with_epoch(mut self, epoch: u64) -> Self {
+        self.epoch = epoch;
+        self
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
+    fn claims_prefix(&self) -> ObjectPath {
+        ObjectPath::from(format!("{}claims", self.prefix_slash()))
+    }
+
+    fn prefix_slash(&self) -> String {
+        let p = self.prefix.trim_end_matches('/');
+        if p.is_empty() {
+            String::new()
+        } else {
+            format!("{p}/")
+        }
+    }
+
+    fn claim_path(&self, epoch: u64) -> ObjectPath {
+        ObjectPath::from(format!(
+            "{}claims/{epoch:0width$}",
+            self.prefix_slash(),
+            width = CLAIM_DIGITS
+        ))
+    }
+
+    /// The highest epoch any writer claimed for this shard (0 if none).
+    pub async fn max_claim(&self) -> Result<u64> {
+        use futures::TryStreamExt;
+        let prefix = self.claims_prefix();
+        let metas: Vec<_> = self.object_store.list(Some(&prefix)).try_collect().await?;
+        Ok(metas
+            .iter()
+            .filter_map(|m| m.location.filename()?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0))
+    }
+
+    /// Records the claim for this store's epoch. `Ok(true)` if this call
+    /// created it, `Ok(false)` if it existed: a writer opened at this epoch
+    /// before (an HA primary must then not write new frames at it).
+    pub async fn claim_new(&self) -> Result<bool> {
+        let opts = PutOptions {
+            mode: PutMode::Create,
+            ..Default::default()
+        };
+        let body = PutPayload::from(format!("{}\n", self.epoch));
+        match self
+            .object_store
+            .put_opts(&self.claim_path(self.epoch), body, opts)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(slatedb::object_store::Error::AlreadyExists { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Fails with [`StorageError::Fenced`] (for good) if a higher epoch claimed
+    /// the shard.
+    async fn check_claims(&self) -> Result<()> {
+        let max = self.max_claim().await?;
+        if max > self.epoch {
+            self.fenced.store(true, Ordering::Release);
+            tracing::warn!(prefix = %self.prefix, epoch = self.epoch, claimed = max,
+                "a newer owner claimed this shard; not writing to it");
+            return Err(StorageError::Fenced);
+        }
+        Ok(())
+    }
+
+    /// Removes claims below this store's epoch (best effort).
+    async fn prune_claims(&self) {
+        use futures::TryStreamExt;
+        let prefix = self.claims_prefix();
+        let Ok(metas) = self
+            .object_store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+        else {
+            return;
+        };
+        for m in metas {
+            let old = m
+                .location
+                .filename()
+                .and_then(|n| n.parse::<u64>().ok())
+                .is_some_and(|e| e < self.epoch);
+            if old {
+                let _ = self.object_store.delete(&m.location).await;
+            }
+        }
+    }
+
     pub fn config(&self) -> &ShardStoreConfig {
         &self.config
+    }
+
+    /// Fenced by a writer that holds no higher claim (see the module docs).
+    pub fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Acquire)
     }
 
     pub async fn state(&self) -> ShardState {
@@ -247,10 +375,11 @@ impl ShardStore {
             }
         }
         batch.put(APPLIED_POSITION_KEY, pos.encode());
-        open.db
+        let r = open
+            .db
             .write_with_options(batch, &WriteOptions::default())
-            .await
-            .map_err(|e| self.slate_err(e))?;
+            .await;
+        self.check(r).await?;
         *applied = pos;
         let _ = self.dirty_since_ms.compare_exchange(
             0,
@@ -265,7 +394,7 @@ impl ShardStore {
     pub async fn get(&self, pk: &str, rk: &str, now_ms: i64) -> Result<Option<StoredValue>> {
         let key = encode_key(pk, rk)?;
         let open = self.open_guard().await?;
-        let raw = open.db.get(&key).await.map_err(|e| self.slate_err(e))?;
+        let raw = self.check(open.db.get(&key).await).await?;
         Ok(match raw {
             Some(b) => resolve(&b)?.filter(|v| !v.is_expired(now_ms)),
             None => None,
@@ -300,14 +429,10 @@ impl ShardStore {
         let limit = limit.clamp(1, MAX_PAGE_ENTITIES);
 
         let open = self.open_guard().await?;
-        let mut it = open
-            .db
-            .scan((lo, hi))
-            .await
-            .map_err(|e| self.slate_err(e))?;
+        let mut it = self.check(open.db.scan((lo, hi)).await).await?;
         let mut page = Page::default();
         let mut bytes = 0usize;
-        while let Some(kv) = it.next().await.map_err(|e| self.slate_err(e))? {
+        while let Some(kv) = self.check(it.next().await).await? {
             let (_, rk) = decode_key(&kv.key)?;
             let full = page.entities.len() >= limit
                 || (!page.entities.is_empty() && bytes + kv.value.len() > MAX_PAGE_BYTES);
@@ -335,9 +460,8 @@ impl ShardStore {
     /// Last position durably in S3: the WAL may be truncated up to its LSN (FR-3.4).
     pub async fn flushed_position(&self) -> Result<Position> {
         let open = self.open_guard().await?;
-        read_position(&open.db, DurabilityLevel::Remote)
-            .await
-            .map_err(|e| self.slate_err_any(e))
+        let r = read_position(&open.db, DurabilityLevel::Remote).await;
+        self.check_any(r).await
     }
 
     /// Like [`Self::flushed_position`], but for background maintenance: returns
@@ -348,10 +472,8 @@ impl ShardStore {
         let Some(open) = g.as_ref() else {
             return Ok(None);
         };
-        read_position(&open.db, DurabilityLevel::Remote)
-            .await
-            .map(Some)
-            .map_err(|e| self.slate_err_any(e))
+        let r = read_position(&open.db, DurabilityLevel::Remote).await;
+        self.check_any(r).await.map(Some)
     }
 
     /// Flushes the MemTable to an L0 SSTable now and returns a position that is
@@ -360,7 +482,7 @@ impl ShardStore {
         let open = self.open_guard().await?;
         let pos = *open.applied.lock().await;
         self.dirty_since_ms.store(0, Ordering::Release);
-        open.db.flush().await.map_err(|e| self.slate_err(e))?;
+        self.check(open.db.flush().await).await?;
         Ok(pos)
     }
 
@@ -373,7 +495,8 @@ impl ShardStore {
         open.flusher.abort();
         self.dirty_since_ms.store(0, Ordering::Release);
         tracing::debug!(prefix = %self.prefix, "parking shard");
-        open.db.close().await.map_err(|e| self.slate_err(e))
+        let r = open.db.close().await;
+        self.check(r).await
     }
 
     /// Parks the shard if it has been idle for `idle_park_after`. Returns whether it
@@ -410,18 +533,42 @@ impl ShardStore {
         self.last_access_ms.store(self.now_ms(), Ordering::Release);
     }
 
-    fn slate_err(&self, e: slatedb::Error) -> StorageError {
-        if StorageError::is_fenced(&e) {
+    async fn check<T>(&self, r: std::result::Result<T, slatedb::Error>) -> Result<T> {
+        match r {
+            Ok(v) => Ok(v),
+            Err(e) => Err(self.slate_err(e).await),
+        }
+    }
+
+    async fn check_any<T>(&self, r: Result<T>) -> Result<T> {
+        match r {
+            Err(StorageError::Slate(e)) => Err(self.slate_err(e).await),
+            r => r,
+        }
+    }
+
+    /// Classifies a SlateDB error. Fenced: for good if a higher epoch claimed
+    /// the shard (or claims are off), else superseded by a stale writer.
+    async fn slate_err(&self, e: slatedb::Error) -> StorageError {
+        if !StorageError::is_fenced(&e) {
+            return StorageError::Slate(e);
+        }
+        if self.epoch == 0 {
             self.fenced.store(true, Ordering::Release);
             return StorageError::Fenced;
         }
-        StorageError::Slate(e)
-    }
-
-    fn slate_err_any(&self, e: StorageError) -> StorageError {
-        match e {
-            StorageError::Slate(e) => self.slate_err(e),
-            e => e,
+        match self.max_claim().await {
+            Ok(max) if max > self.epoch => {
+                self.fenced.store(true, Ordering::Release);
+                StorageError::Fenced
+            }
+            Ok(_) => {
+                tracing::warn!(prefix = %self.prefix, epoch = self.epoch,
+                    "a stale writer fenced this shard's SlateDB handle; it must be reopened");
+                self.superseded.store(true, Ordering::Release);
+                StorageError::Superseded
+            }
+            Err(_) => StorageError::Slate(e),
         }
     }
 
@@ -429,6 +576,9 @@ impl ShardStore {
         loop {
             if self.fenced.load(Ordering::Acquire) {
                 return Err(StorageError::Fenced);
+            }
+            if self.superseded.load(Ordering::Acquire) {
+                return Err(StorageError::Superseded);
             }
             let g = self.inner.read().await;
             if let Ok(g) = RwLockReadGuard::try_map(g, Option::as_ref) {
@@ -460,13 +610,27 @@ impl ShardStore {
         if let Some(c) = &self.cache {
             b = b.with_db_cache(Arc::clone(c), cache_id(&self.prefix));
         }
-        // TODO(M3): EpochClaim — open with the shard's etcd epoch (FR-3.3, FR-4.3).
-        let db = b.build().await.map_err(|e| self.slate_err(e))?;
+        if self.epoch > 0 {
+            // Claim the epoch, and never open under a newer owner.
+            self.claim_new().await?;
+            self.check_claims().await?;
+        }
+        let built = b.build().await;
+        let db = self.check(built).await?;
+        if self.epoch > 0 {
+            // A newer owner claimed while we opened: ours fenced it (it
+            // recovers by reopening, as its claim is the highest); let go.
+            if let Err(e) = self.check_claims().await {
+                let _ = db.close().await;
+                return Err(e);
+            }
+            self.prune_claims().await;
+        }
         let applied = match read_position(&db, DurabilityLevel::Memory).await {
             Ok(p) => p,
             Err(e) => {
                 let _ = db.close().await;
-                return Err(self.slate_err_any(e));
+                return Err(self.check_any::<()>(Err(e)).await.unwrap_err());
             }
         };
         tracing::debug!(prefix = %self.prefix, ?applied, "opened shard");

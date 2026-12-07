@@ -58,6 +58,10 @@ pub enum ShardState {
     Active,
     /// The primary changed; the new one opens once `handoff_from` released it.
     Moving,
+    /// HA failover (spec §5.3): the epoch was raised; every member holds its
+    /// WAL and serves nothing while the controller fences them and picks the
+    /// member with the longest log as the new primary.
+    Fencing,
     /// Every node must release the shard (table deleted or creation failed).
     Deleting,
 }
@@ -68,6 +72,7 @@ impl ShardState {
             ShardState::Creating => "CREATING",
             ShardState::Active => "ACTIVE",
             ShardState::Moving => "MOVING",
+            ShardState::Fencing => "FENCING",
             ShardState::Deleting => "DELETING",
         }
     }
@@ -105,6 +110,10 @@ pub enum ReportState {
     Ready,
     /// Could not open, or could not release; `error` says why. Retried.
     Failed,
+    /// An HA primary that already opened at this epoch (it restarted or
+    /// failed): it may not write new frames at it. The controller fails the
+    /// shard over to a new epoch, with this node as a candidate.
+    NeedsEpoch,
 }
 
 /// `control/leader/<lease>`: the elected `cheaptable-control`.
@@ -131,7 +140,7 @@ pub struct NodeRecord {
     pub az: String,
     /// DataPlane gRPC address the proxy dials, `host:port`.
     pub grpc_addr: String,
-    /// Replication address (M3).
+    /// Replication address (`Replication` gRPC), `host:port`.
     pub wal_addr: String,
     #[serde(default)]
     pub pool: Pool,
@@ -264,6 +273,17 @@ impl ShardRecord {
         } else {
             None
         }
+    }
+
+    /// Primary and backups: the nodes whose WALs hold the shard's log (HA).
+    pub fn log_members(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![self.primary_node_id.as_str()];
+        for r in &self.replicas {
+            if !out.contains(&r.as_str()) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     /// Every node that may hold state for this shard.

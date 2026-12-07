@@ -2,7 +2,7 @@
 //! HA table and a 1-shard Non-HA table, balanced across the AZs, and `DrainNode`
 //! moves every shard off a node without losing data.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use cheaptable_integration_tests::*;
@@ -373,17 +373,18 @@ async fn node_restart_reopens_its_shards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drain_moves_shards_off_a_dead_node() {
+    // Non-HA: an HA primary on a dead node fails over by itself (tests/ha.rs).
     let Some(etcd) = etcd() else { return };
     let mut c = Cluster::new(etcd).await;
     c.start_controller("ctl-1").await;
     c.start_nodes(&AZS, 2).await;
     let mut admin = c.admin().await;
     let t = admin
-        .create_table(create_req("t1", "ha", DurabilityMode::HaMultiAz, 3))
+        .create_table(create_req("t1", "kv", DurabilityMode::NonHaSingleNode, 3))
         .await
         .unwrap()
         .into_inner();
-    let r = Router::new(&c, "t1", "ha");
+    let r = Router::new(&c, "t1", "kv");
     write_rows(&r, 30, 0).await;
     // Flush to S3 so the rows survive losing the primary's disk.
     for n in c.nodes.values() {
@@ -409,13 +410,10 @@ async fn drain_moves_shards_off_a_dead_node() {
     let res = c.drain(&victim, true, 30).await;
     assert!(res.complete, "{res:?}");
     let after = c.shards(&t.table_id).await;
-    let mut azs = BTreeMap::new();
     for s in &after {
-        assert!(!s.members().any(|m| m == victim));
-        azs.insert(s.shard_id, s.replicas.len());
+        assert!(!s.members().any(|m| m == victim), "{s:?}");
     }
-    assert!(azs.values().all(|&n| n == 2));
-    let r = Router::new(&c, "t1", "ha");
+    let r = Router::new(&c, "t1", "kv");
     check_rows(&r, 30, 0).await;
     drop(r);
     c.shutdown().await;
