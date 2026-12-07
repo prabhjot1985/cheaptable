@@ -103,8 +103,9 @@ modes, WAL replay on restart, and WAL truncation after S3 flush.
 registration with 3 s leases and shard assignment watches, leader-elected `cheaptable-control`
 with AZ-aware placement (HA triplets over 3 AZs with rotated primaries, Non-HA single owners),
 the `CreateTable` saga (`CREATING -> ACTIVE`), Get / List / Update / DeleteTable, ListNodes,
-DrainNode (flush-then-handoff, epoch + 1) and GetShardMap. HA tables are placed as triplets
-but are not replicated until M3. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
+DrainNode (flush-then-handoff, epoch + 1) and GetShardMap. Nodes keep serving through an etcd
+outage; draining a node whose lease lapsed first asks it on its API port to stop and flush
+(`NodeControl.ReleaseShards`). HA tables are placed as triplets but are not replicated until M3. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
 for the milestone plan.
 
 | Milestone | Focus |

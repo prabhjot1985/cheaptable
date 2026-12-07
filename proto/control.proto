@@ -128,6 +128,32 @@ message UndrainNodeResponse {}
 message GetShardMapRequest { TenantContext tenant = 1; string table_name = 2; }
 message GetShardMapResponse { TableMetadata table = 1; repeated ShardAssignment shards = 2; }
 
+// ---- Controller -> node, on the node's API port ----
+service NodeControl {
+  // Hands shards over from a node whose etcd lease lapsed but that may still
+  // be serving (cut off from etcd only). For each shard hosted below
+  // `new_epoch` the node stops serving it (in-flight writes finish, later ones
+  // are refused), flushes it to S3, and from then on never opens it below
+  // `new_epoch`. Idempotent.
+  rpc ReleaseShards(ReleaseShardsRequest) returns (ReleaseShardsResponse);
+}
+
+message ShardRelease { string table_id = 1; uint32 shard_id = 2; uint64 new_epoch = 3; }
+message ReleaseShardsRequest {
+  // The node the caller means; a node with another id refuses (address reuse).
+  string node_id = 1;
+  repeated ShardRelease shards = 2;
+}
+message ShardReleaseResult {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  // The node no longer serves the shard below new_epoch.
+  bool released = 3;
+  // Set when the flush to S3 failed: writes not yet in S3 are lost.
+  string error = 4;
+}
+message ReleaseShardsResponse { repeated ShardReleaseResult results = 1; }
+
 // ---- C. Internal node <-> control plane (spec §5.2.C) ----
 // Reserved. Since M2, nodes register (leased `nodes/<id>` keys), follow their
 // assignments (`shards/` watch) and report what they host (leased `reports/` keys)

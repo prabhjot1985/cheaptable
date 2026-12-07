@@ -318,6 +318,12 @@ impl Cluster {
         n
     }
 
+    /// Closes a node's API port (DataPlane + NodeControl); it keeps running
+    /// and hosting its shards otherwise.
+    pub async fn stop_api(&mut self, id: &str) {
+        self.nodes.get_mut(id).expect("node").served.stop().await;
+    }
+
     /// Crash: stop serving and heartbeating without flushing; the lease expires.
     pub async fn crash_node(&mut self, id: &str) {
         let mut n = self.nodes.remove(id).expect("node");

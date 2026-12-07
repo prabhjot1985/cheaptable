@@ -31,6 +31,7 @@ CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integratio
   `UpdateTable` propagation to nodes, delete semantics, provisioning timeout (`FAILED` +
   teardown + GC record), leader failover and follower redirects
 * `partition.rs` – a node cut off from etcd (TCP relay `EtcdLink`) keeps serving reads and
-  writes past its lease and re-registers on reconnect; once its shard is drained to another
-  node, SlateDB fences it out, it drops the shard while still cut off, and after reconnecting
-  never reopens or reports it
+  writes past its lease and re-registers on reconnect. Draining it calls `ReleaseShards` on
+  its API port, so even writes it took after its lease lapsed survive the handoff; if its API
+  is unreachable too, SlateDB fences it out once the new owner opens the shard. Either way it
+  never reopens or reports the shard after reconnecting

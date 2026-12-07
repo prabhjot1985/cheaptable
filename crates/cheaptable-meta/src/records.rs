@@ -237,6 +237,10 @@ pub struct ShardRecord {
     /// after this node has flushed it to S3 and withdrawn its report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_from: Option<String>,
+    /// While `MOVING`: `handoff_from`'s last known API address, for
+    /// `NodeControl.ReleaseShards` if its lease lapsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_addr: Option<String>,
     #[serde(default)]
     pub flushed_lsn: u64,
     #[serde(default)]
@@ -338,6 +342,7 @@ mod tests {
             replicas: vec!["b".into(), "c".into()],
             state: ShardState::Active,
             handoff_from: None,
+            handoff_addr: None,
             flushed_lsn: 0,
             wal_sync: WalSync::Fsync,
             default_ttl_sec: 0,

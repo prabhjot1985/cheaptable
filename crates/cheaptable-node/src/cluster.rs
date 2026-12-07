@@ -15,13 +15,16 @@
 //!   A fenced shard is never reopened at the epoch it was fenced at (reopening
 //!   would fence the new owner in turn) and its WAL is dropped.
 //!
-//!   Cost: if the shards of a node that is cut off but alive are moved (a manual
-//!   drain in M2, failover from M3), that node keeps acknowledging writes into
-//!   its local WAL until SlateDB fences it (its next manifest poll after the new
-//!   owner opens). Those writes are lost, and its reads may be stale meanwhile.
-//!   HA shards close this gap in M3: backups reject frames from a stale epoch.
-//!   TODO(hardening): ask peers whether they can reach etcd and step down only
-//!   when they can (this node is the isolated one); see docs/build-plan.md.
+//!   Moving the shards of a node that is cut off but alive: the route switches
+//!   first (up-to-date proxies stop sending it anything), then the controller
+//!   asks the node on its API port to stop serving and flush them
+//!   (`NodeControl.ReleaseShards`) before the new owner opens them, so nothing
+//!   it acknowledged is lost. If the controller cannot reach it either, the
+//!   handoff goes ahead and the node keeps acknowledging writes from stale
+//!   routes until SlateDB fences it (its next manifest poll after the new owner
+//!   opens); those writes are lost. HA closes that gap in M3 (backups reject
+//!   stale-epoch frames); TODO(valkvork): stop the node's instance first. Other
+//!   hardening options are listed in docs/build-plan.md.
 //! * **Assignments:** a watch on `shards/` keeps every record naming this node.
 //!   The node hosts a shard when it is the primary (or Non-HA owner) and the
 //!   shard is `CREATING` or `ACTIVE`, at the record's epoch. As a backup it only
@@ -35,6 +38,9 @@
 //!   reopening and closing again. If nobody waits (the shard was handed over
 //!   without this node, or the table deleted) the WAL is dropped instead:
 //!   reopening could fence the new owner.
+//! * **Released by the controller:** a node cut off from etcd may be asked on its
+//!   API port to release shards (`NodeControl.ReleaseShards`, see
+//!   [`crate::node_control`]); those are never reopened below the new epoch.
 //! * **Reports:** `reports/<node_id>/<table_id>/<shard_id>` under the node's
 //!   lease, so they vanish if the node dies. The controller's `CreateTable` saga
 //!   waits for them.
@@ -141,6 +147,7 @@ impl ClusterAgent {
             cfg.node_id
         );
         anyhow::ensure!(!cfg.az.is_empty(), "the node's AZ is required");
+        node.set_node_id(&cfg.node_id);
         let shared = Arc::new(Shared {
             node,
             meta,
@@ -619,6 +626,12 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
     let mut opening = JoinSet::new();
     for (key, d) in &desired {
         let Desire::Host(r) = d else { continue };
+        if node
+            .release_floor(&key.0, key.1)
+            .is_some_and(|f| r.epoch < f)
+        {
+            continue; // the controller took it away (`NodeControl.ReleaseShards`)
+        }
         if local.fenced.contains_key(key) {
             // Assigned at the epoch another writer fenced: never open it again.
             if !local

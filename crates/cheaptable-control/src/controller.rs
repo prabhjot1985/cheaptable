@@ -13,7 +13,11 @@
 //!   key goes once no node reports holding it; then the table key goes and a
 //!   `gc/<table_id>` record queues its S3 prefix for the M5 garbage collector.
 //! * **`ACTIVE`**: a `MOVING` shard becomes `ACTIVE` once its previous primary
-//!   (`handoff_from`) released it (flushed to S3) or died; shard settings follow
+//!   (`handoff_from`) released it (flushed to S3, withdrew its report). If that
+//!   node's lease lapsed it may still be serving, cut off from etcd only: it is
+//!   first asked on its API port (`NodeControl.ReleaseShards`, at
+//!   `handoff_addr`) to stop serving and flush; if it cannot be reached the
+//!   handoff goes ahead without its un-flushed writes. Shard settings follow
 //!   the table (`UpdateTable`); routing entries are repaired (e.g. a restarted
 //!   node's new address).
 //! * **Drains**: every `ACTIVE` shard on a draining node is moved: an HA primary
@@ -57,6 +61,8 @@ pub struct ControllerConfig {
     pub policy: Policy,
     /// Quotas for tenants without a `tenants/` record or limit (none by default).
     pub default_quotas: Quotas,
+    /// Deadline of a `NodeControl.ReleaseShards` call (connect + flush).
+    pub release_timeout: Duration,
 }
 
 impl ControllerConfig {
@@ -69,6 +75,7 @@ impl ControllerConfig {
             election_ttl: Duration::from_secs(5),
             policy: Policy::default(),
             default_quotas: Quotas::default(),
+            release_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -123,6 +130,20 @@ impl Unit {
 struct Plan {
     units: Vec<Unit>,
     touched: HashSet<String>,
+    /// `NodeControl.ReleaseShards` calls to start, by (node, address).
+    releases: HashMap<(String, String), Vec<pb::ShardRelease>>,
+    /// Releases the pass still waits for.
+    awaiting: HashSet<ReleaseKey>,
+}
+
+/// A shard handed over from a lease-less node: (node, table_id, shard_id, new epoch).
+type ReleaseKey = (String, String, u32, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Release {
+    InFlight,
+    /// The node released the shard, or could not be reached.
+    Done,
 }
 
 impl Plan {
@@ -144,6 +165,9 @@ pub struct Controller {
     kick: Notify,
     /// Last pass's reasons why shards could not leave draining nodes.
     drain_errors: Mutex<HashMap<String, Vec<String>>>,
+    /// `NodeControl.ReleaseShards` calls for handoffs from lease-less nodes.
+    /// In memory: a new leader calls again (the call is idempotent).
+    releases: Mutex<HashMap<ReleaseKey, Release>>,
 }
 
 impl Controller {
@@ -155,6 +179,7 @@ impl Controller {
             lock: tokio::sync::Mutex::new(()),
             kick: Notify::new(),
             drain_errors: Mutex::new(HashMap::new()),
+            releases: Mutex::new(HashMap::new()),
         })
     }
 
@@ -421,6 +446,7 @@ impl Controller {
                     replicas: p.replicas,
                     state: ShardState::Creating,
                     handoff_from: None,
+                    handoff_addr: None,
                     flushed_lsn: 0,
                     wal_sync: table.wal_sync(),
                     default_ttl_sec: table.default_ttl_sec,
@@ -743,7 +769,7 @@ impl Controller {
     // ---- reconciler ----
 
     /// One reconciler pass (leader only). See the module docs.
-    pub async fn reconcile(&self) -> Result<()> {
+    pub async fn reconcile(self: &Arc<Self>) -> Result<()> {
         let fence = self.fence()?;
         let _g = self.lock.lock().await;
         let st = ClusterState::load(&self.meta).await?;
@@ -768,10 +794,121 @@ impl Controller {
         }
         let errors = self.plan_drains(&st, &mut plan);
         *self.drain_errors.lock().unwrap() = errors;
+        self.start_releases(&plan);
         if !plan.units.is_empty() {
             self.commit(&fence, plan.units).await?;
         }
         Ok(())
+    }
+
+    /// Whether the handoff of `s` (`MOVING`) from `from` may complete: `from`
+    /// released the shard. A live node does so on its own (flush, then withdraw
+    /// its report). A node whose lease lapsed may still be serving, cut off from
+    /// etcd only: it is asked on its API port to stop and flush first.
+    fn handoff_released(
+        &self,
+        st: &ClusterState,
+        s: &ShardRecord,
+        from: &str,
+        plan: &mut Plan,
+    ) -> bool {
+        if st.is_alive(from) {
+            return !st.holds(from, &s.table_id, s.shard_id);
+        }
+        let Some(addr) = s.handoff_addr.as_deref().filter(|a| !a.is_empty()) else {
+            return true; // no address known: nothing to call
+        };
+        let key: ReleaseKey = (from.to_owned(), s.table_id.clone(), s.shard_id, s.epoch);
+        let state = self.releases.lock().unwrap().get(&key).copied();
+        plan.awaiting.insert(key);
+        match state {
+            Some(Release::Done) => true,
+            Some(Release::InFlight) => false,
+            None => {
+                plan.releases
+                    .entry((from.to_owned(), addr.to_owned()))
+                    .or_default()
+                    .push(pb::ShardRelease {
+                        table_id: s.table_id.clone(),
+                        shard_id: s.shard_id,
+                        new_epoch: s.epoch,
+                    });
+                false
+            }
+        }
+    }
+
+    /// Starts the pass's `ReleaseShards` calls; forgets calls no handoff waits for.
+    fn start_releases(self: &Arc<Self>, plan: &Plan) {
+        let mut releases = self.releases.lock().unwrap();
+        releases.retain(|k, _| plan.awaiting.contains(k));
+        for ((node, addr), shards) in &plan.releases {
+            let keys: Vec<ReleaseKey> = shards
+                .iter()
+                .map(|r| (node.clone(), r.table_id.clone(), r.shard_id, r.new_epoch))
+                .collect();
+            for k in &keys {
+                releases.insert(k.clone(), Release::InFlight);
+            }
+            let c = Arc::clone(self);
+            let (node, addr, shards) = (node.clone(), addr.clone(), shards.clone());
+            tokio::spawn(async move {
+                c.release_on(&node, &addr, shards).await;
+                let mut releases = c.releases.lock().unwrap();
+                for k in keys {
+                    if let Some(v) = releases.get_mut(&k) {
+                        *v = Release::Done;
+                    }
+                }
+                drop(releases);
+                c.kick();
+            });
+        }
+    }
+
+    /// Asks a lease-less node to stop serving and flush `shards`. If it cannot
+    /// be reached it is most likely dead (proxies cannot reach it either), and
+    /// the handoff goes ahead without its un-flushed writes.
+    async fn release_on(&self, node: &str, addr: &str, shards: Vec<pb::ShardRelease>) {
+        tracing::info!(%node, %addr, shards = shards.len(),
+            "node's lease lapsed: asking it to release shards before handing them over");
+        let call = async {
+            let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .map_err(|e| e.to_string())?
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(self.cfg.release_timeout)
+                .connect()
+                .await
+                .map_err(|e| e.to_string())?;
+            pb::node_control_client::NodeControlClient::new(ch)
+                .release_shards(pb::ReleaseShardsRequest {
+                    node_id: node.to_owned(),
+                    shards,
+                })
+                .await
+                .map(tonic::Response::into_inner)
+                .map_err(|s| s.message().to_owned())
+        };
+        match tokio::time::timeout(self.cfg.release_timeout, call).await {
+            Ok(Ok(resp)) => {
+                for r in resp.results {
+                    if r.error.is_empty() {
+                        tracing::info!(%node, table = %r.table_id, shard = r.shard_id,
+                            "node released the shard (flushed to S3)");
+                    } else {
+                        tracing::error!(%node, table = %r.table_id, shard = r.shard_id, error = %r.error,
+                            "node stopped serving the shard but its flush failed; un-flushed writes are lost");
+                    }
+                }
+            }
+            // TODO(valkvork): fence the node's instance (stop it, confirmed)
+            // before handing over, so an unreachable but alive node cannot keep
+            // acknowledging writes from proxies with stale routes.
+            Ok(Err(e)) => tracing::warn!(%node, %addr, error = %e,
+                "node unreachable; handing its shards over without its un-flushed writes"),
+            Err(_) => tracing::warn!(%node, %addr,
+                "node did not answer in time; handing its shards over without its un-flushed writes"),
+        }
     }
 
     fn not_ready(st: &ClusterState, node: &str, s: &ShardRecord) -> Option<String> {
@@ -872,25 +1009,18 @@ impl Controller {
             if s.state == ShardState::Moving
                 && s.handoff_from
                     .as_deref()
-                    .is_none_or(|h| !st.holds(h, &s.table_id, s.shard_id))
+                    .is_none_or(|h| self.handoff_released(st, &s, h, plan))
             {
                 tracing::info!(table = %tr.table_name, shard = s.shard_id, epoch = s.epoch,
                     from = ?s.handoff_from, to = %s.primary_node_id, "shard handoff complete");
                 s.state = ShardState::Active;
                 s.handoff_from = None;
+                s.handoff_addr = None;
             }
             let route_key = keys.route(&tr.tenant_id, &tr.table_name, s.shard_id);
             // A primary whose lease lapsed may only be cut off from etcd and
             // still serving: keep routing to its last known address.
-            let addr = match st.grpc_addr(&s.primary_node_id) {
-                "" => st
-                    .routes
-                    .get(&route_key)
-                    .filter(|r| r.value.primary_node_id == s.primary_node_id)
-                    .map_or("", |r| r.value.primary_grpc_addr.as_str()),
-                a => a,
-            };
-            let want = route_for(&s, addr);
+            let want = route_for(&s, last_addr(st, &route_key, &s.primary_node_id));
             let shard_changed = s != v.value;
             let route_changed = st.routes.get(&route_key).map(|r| &r.value) != Some(&want);
             if shard_changed || route_changed {
@@ -1005,7 +1135,8 @@ impl Controller {
                     Isolation::for_tenant(&s.tenant_id, tier),
                     st.table_shares(&s.table_id),
                 );
-                match move_off(st, &mut placer, s, node) {
+                let route_key = keys.route(&s.tenant_id, &s.table_name, s.shard_id);
+                match move_off(st, &mut placer, s, node, last_addr(st, &route_key, node)) {
                     Ok(moved) => {
                         tracing::info!(table = %s.table_name, shard = s.shard_id, from = %node,
                             primary = %moved.primary_node_id, replicas = ?moved.replicas,
@@ -1015,7 +1146,7 @@ impl Controller {
                             Unit::default()
                                 .unchanged(v)
                                 .put(&v.key, &moved)
-                                .put(&keys.route(&s.tenant_id, &s.table_name, s.shard_id), &route),
+                                .put(&route_key, &route),
                         );
                     }
                     Err(why) => errors.entry(node.clone()).or_default().push(format!(
@@ -1029,12 +1160,26 @@ impl Controller {
     }
 }
 
-/// The shard's record after moving `node` out of it.
+/// `node`'s API address: from its record, else (lease lapsed) from the shard's
+/// route if it still names the node.
+fn last_addr<'a>(st: &'a ClusterState, route_key: &str, node: &'a str) -> &'a str {
+    match st.grpc_addr(node) {
+        "" => st
+            .routes
+            .get(route_key)
+            .filter(|r| r.value.primary_node_id == node)
+            .map_or("", |r| r.value.primary_grpc_addr.as_str()),
+        a => a,
+    }
+}
+
+/// The shard's record after moving `node` (API address `node_addr`) out of it.
 fn move_off(
     st: &ClusterState,
     placer: &mut Placer<'_>,
     s: &ShardRecord,
     node: &str,
+    node_addr: &str,
 ) -> std::result::Result<ShardRecord, String> {
     let az_of = |id: &str| st.nodes.get(id).map(|n| n.value.az.clone());
     let node_az = az_of(node);
@@ -1079,6 +1224,7 @@ fn move_off(
         out.epoch += 1;
         out.state = ShardState::Moving;
         out.handoff_from = Some(node.to_owned());
+        out.handoff_addr = Some(node_addr.to_owned()).filter(|a| !a.is_empty());
     } else {
         // A backup holds no data before M3 replication: swap it directly.
         let exclude: HashSet<&str> = s.members().collect();
