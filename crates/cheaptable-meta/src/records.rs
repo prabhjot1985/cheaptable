@@ -150,6 +150,10 @@ pub struct NodeRecord {
 pub struct DrainRecord {
     pub node_id: String,
     pub requested_at_ms: i64,
+    /// Move shards without the node's confirmation that it flushed them: what
+    /// it has not flushed to S3 is lost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -233,8 +237,9 @@ pub struct ShardRecord {
     #[serde(default)]
     pub replicas: Vec<String>,
     pub state: ShardState,
-    /// While `MOVING`: the previous primary. The new primary opens the shard only
-    /// after this node has flushed it to S3 and withdrawn its report.
+    /// While `MOVING` (forced drain): the previous primary. The new primary opens
+    /// the shard only after this node withdrew its report (it flushed to S3 and
+    /// closed the shard) or is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff_from: Option<String>,
     #[serde(default)]

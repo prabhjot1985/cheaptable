@@ -24,13 +24,15 @@ CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integratio
 
 * `cluster.rs` – M2 exit criteria: 6 nodes over 3 AZs, a 6-shard HA table (3 AZs per shard,
   2 primaries per AZ, 1 primary + 3 copies per node) and a 1-shard Non-HA table, data through
-  the routing table, `DrainNode` of the Non-HA owner (handoff with epoch + 1, no data lost),
-  `DeleteTable` cleanup; graceful and crash node restarts (WAL replay, nothing lost); draining
-  a dead node
+  the routing table, graceful `DrainNode` of the Non-HA owner (release + flush, then epoch + 1,
+  no data lost), `DeleteTable` cleanup; graceful and crash node restarts (WAL replay, nothing lost); a dead
+  node needs a forced drain
 * `admin.rs` – `CreateTable` idempotency / validation / quotas / dedicated pools, List paging,
   `UpdateTable` propagation to nodes, delete semantics, provisioning timeout (`FAILED` +
   teardown + GC record), leader failover and follower redirects
 * `partition.rs` – a node cut off from etcd (TCP relay `EtcdLink`) keeps serving reads and
-  writes past its lease and re-registers on reconnect; once its shard is drained to another
-  node, SlateDB fences it out, it drops the shard while still cut off, and after reconnecting
-  never reopens or reports it
+  writes past its lease and re-registers on reconnect. A graceful drain releases it over its
+  API port first, so even writes it took after its lease lapsed survive; if its API is
+  unreachable too the graceful drain writes nothing and reports why, and a forced drain moves
+  the shard (SlateDB fences the old node). A release whose move is never committed is served
+  again after the hold; a release naming another node is refused

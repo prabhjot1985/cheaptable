@@ -101,10 +101,16 @@ enum Cmd {
         #[arg(long, default_value = "")]
         az: String,
     },
+    /// Moves every shard off a node. Graceful unless `--force`: a primary moves
+    /// only once the node confirmed it flushed to S3 and stopped serving it.
     DrainNode {
         node_id: String,
         #[arg(long, default_value_t = 60)]
         timeout: u32,
+        /// Move shards even if the node cannot confirm (e.g. it is down):
+        /// writes it has not flushed to S3 are lost.
+        #[arg(long)]
+        force: bool,
     },
     UndrainNode {
         node_id: String,
@@ -318,10 +324,15 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
-        Cmd::DrainNode { node_id, timeout } => {
+        Cmd::DrainNode {
+            node_id,
+            timeout,
+            force,
+        } => {
             let req = pb::DrainNodeRequest {
                 node_id,
                 timeout_sec: timeout,
+                force,
             };
             let r = leader_call!(ep, ClusterAdminClient, |c| c.drain_node(req.clone()))
                 .map_err(status_err)?

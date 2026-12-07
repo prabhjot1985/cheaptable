@@ -12,6 +12,7 @@ pub mod cluster;
 pub mod config;
 pub mod error;
 pub mod node;
+pub mod node_control;
 pub mod ops;
 pub mod server;
 pub mod service;

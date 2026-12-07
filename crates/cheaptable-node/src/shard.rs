@@ -225,6 +225,19 @@ impl Shard {
         self.applied.borrow().failed.clone()
     }
 
+    /// What reopening this shard as it is takes.
+    pub fn params(&self) -> crate::node::ShardParams {
+        crate::node::ShardParams {
+            tenant_id: self.tenant_id.clone(),
+            table_id: self.table_id.clone(),
+            range: self.range,
+            epoch: self.epoch,
+            sync: self.sync,
+            default_ttl_ms: self.default_ttl_ms(),
+            idle_park_after: Some(self.store.config().idle_park_after),
+        }
+    }
+
     /// Another writer claimed the shard's SlateDB manifest: this handle can
     /// never write again, and reopening would fence that writer in turn.
     pub async fn is_fenced(&self) -> bool {

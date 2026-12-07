@@ -185,6 +185,20 @@ impl Cluster {
         }
     }
 
+    /// `DrainNode` through the leader.
+    pub async fn drain(&self, node: &str, force: bool, timeout_sec: u32) -> pb::DrainNodeResponse {
+        self.cluster_admin()
+            .await
+            .drain_node(pb::DrainNodeRequest {
+                node_id: node.into(),
+                timeout_sec,
+                force,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
     /// Index of the elected leader, waiting for one.
     pub async fn leader(&self) -> usize {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -316,6 +330,12 @@ impl Cluster {
             a.shutdown().await.unwrap();
         }
         n
+    }
+
+    /// Closes a node's API port (DataPlane + NodeControl); it keeps running
+    /// and hosting its shards otherwise.
+    pub async fn stop_api(&mut self, id: &str) {
+        self.nodes.get_mut(id).expect("node").served.stop().await;
     }
 
     /// Crash: stop serving and heartbeating without flushing; the lease expires.
