@@ -220,6 +220,19 @@ impl Cluster {
     }
 
     pub async fn start_node(&mut self, id: &str, az: &str) {
+        let endpoints = self.endpoints.clone();
+        self.start_node_with(id, az, endpoints).await;
+    }
+
+    /// Starts a node that reaches etcd only through an [`EtcdLink`] the test
+    /// can cut, like a network partition between that node and etcd.
+    pub async fn start_linked_node(&mut self, id: &str, az: &str) -> EtcdLink {
+        let link = EtcdLink::start(&self.endpoints[0]).await;
+        self.start_node_with(id, az, vec![link.endpoint()]).await;
+        link
+    }
+
+    async fn start_node_with(&mut self, id: &str, az: &str, endpoints: Vec<String>) {
         let wal_root = self.wal_root(id);
         let opts = NodeOptions {
             wal_root: wal_root.clone(),
@@ -246,7 +259,7 @@ impl Cluster {
             .await
             .unwrap();
         });
-        let meta = MetaStore::connect(&self.endpoints, self.meta.keys().root())
+        let meta = MetaStore::connect(&endpoints, self.meta.keys().root())
             .await
             .unwrap();
         let mut cfg = ClusterConfig::new(id, az, addr.to_string());
@@ -370,6 +383,66 @@ impl Cluster {
                 Some(etcd_client::DeleteOptions::new().with_prefix()),
             )
             .await;
+    }
+}
+
+/// A TCP relay between one node and etcd. [`Self::cut`] drops every
+/// connection and refuses new ones until [`Self::heal`].
+pub struct EtcdLink {
+    addr: SocketAddr,
+    cut: tokio::sync::watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl EtcdLink {
+    async fn start(upstream: &str) -> EtcdLink {
+        let upstream = upstream
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (cut, rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut down, _)) = listener.accept().await else {
+                    continue;
+                };
+                if *rx.borrow() {
+                    continue; // dropped: connection reset
+                }
+                let upstream = upstream.clone();
+                let mut rx = rx.clone();
+                tokio::spawn(async move {
+                    let Ok(mut up) = tokio::net::TcpStream::connect(&upstream).await else {
+                        return;
+                    };
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut down, &mut up) => {}
+                        _ = rx.wait_for(|c| *c) => {}
+                    }
+                });
+            }
+        });
+        EtcdLink { addr, cut, task }
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn cut(&self) {
+        self.cut.send_replace(true);
+    }
+
+    pub fn heal(&self) {
+        self.cut.send_replace(false);
+    }
+}
+
+impl Drop for EtcdLink {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 

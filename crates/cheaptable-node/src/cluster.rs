@@ -2,11 +2,26 @@
 //! its shard assignments, and reports what it hosts.
 //!
 //! * **Registration:** `nodes/<node_id>` under a lease (`lease_ttl`, 3 s; renewed
-//!   every `renew_every`, 1 s). If renewals stall for two thirds of the TTL the
-//!   node *fences itself*: it closes every shard (flushing to S3) because the
-//!   control plane may already consider it dead and hand its shards to another
-//!   node. Once etcd is reachable again it registers under a new lease and
-//!   reopens what it still owns (local WAL replay, nothing lost).
+//!   every `renew_every`, 1 s). Once the lease is lost the node registers again
+//!   under a new one as soon as etcd answers.
+//! * **etcd loss does not stop the node.** A node cannot tell "etcd is down"
+//!   from "I am cut off from etcd", and stopping in the first case turns an etcd
+//!   outage into a full data-plane outage while protecting nothing: no shard can
+//!   move without an etcd write. So the node keeps serving what it hosts and lets
+//!   go of a shard only when (a) a *fresh* view of `shards/` says it no longer
+//!   owns it, or (b) SlateDB reports that another writer claimed the shard
+//!   (`Fenced`). Once renewals stall the cached assignments are distrusted:
+//!   nothing is opened, reopened or reported until a new snapshot of `shards/`.
+//!   A fenced shard is never reopened at the epoch it was fenced at (reopening
+//!   would fence the new owner in turn) and its WAL is dropped.
+//!
+//!   Cost: if the shards of a node that is cut off but alive are moved (a manual
+//!   drain in M2, failover from M3), that node keeps acknowledging writes into
+//!   its local WAL until SlateDB fences it (its next manifest poll after the new
+//!   owner opens). Those writes are lost, and its reads may be stale meanwhile.
+//!   HA shards close this gap in M3: backups reject frames from a stale epoch.
+//!   TODO(hardening): ask peers whether they can reach etcd and step down only
+//!   when they can (this node is the isolated one); see docs/build-plan.md.
 //! * **Assignments:** a watch on `shards/` keeps every record naming this node.
 //!   The node hosts a shard when it is the primary (or Non-HA owner) and the
 //!   shard is `CREATING` or `ACTIVE`, at the record's epoch. As a backup it only
@@ -15,13 +30,18 @@
 //! * **Release:** a shard the node no longer owns is closed (in-flight writes
 //!   finish, the MemTable is flushed to S3), its WAL directory is deleted, and its
 //!   report withdrawn: that withdrawal is what lets the new primary open it. If
-//!   the flush fails, the WAL is kept and the release retried (reopen + close).
+//!   the flush fails while the new primary waits for this node (`MOVING`,
+//!   `handoff_from` = this node), the WAL is kept and the release retried by
+//!   reopening and closing again. If nobody waits (the shard was handed over
+//!   without this node, or the table deleted) the WAL is dropped instead:
+//!   reopening could fence the new owner.
 //! * **Reports:** `reports/<node_id>/<table_id>/<shard_id>` under the node's
 //!   lease, so they vanish if the node dies. The controller's `CreateTable` saga
 //!   waits for them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,10 +105,17 @@ struct Shared {
     meta: MetaStore,
     cfg: ClusterConfig,
     started_at_ms: i64,
-    /// Current lease; `None` while unregistered or self-fenced.
+    /// Current lease; `None` until registered.
     lease: watch::Sender<Option<i64>>,
     /// Records naming this node, by etcd key; `None` until the first snapshot.
     assignments: Mutex<Option<HashMap<String, ShardRecord>>>,
+    /// `assignments` is fresh when `synced >= want_sync`. A stalled or lost
+    /// lease bumps `want_sync` (shards may have moved meanwhile); the watch task stores the
+    /// value it saw before each `shards/` snapshot into `synced`.
+    want_sync: AtomicU64,
+    synced: AtomicU64,
+    /// Makes the watch task take a new snapshot.
+    resync: Notify,
     wake: Notify,
 }
 
@@ -121,6 +148,9 @@ impl ClusterAgent {
             started_at_ms: now_ms(),
             lease: watch::Sender::new(None),
             assignments: Mutex::new(None),
+            want_sync: AtomicU64::new(0),
+            synced: AtomicU64::new(0),
+            resync: Notify::new(),
             wake: Notify::new(),
         });
         let lease = shared.register().await?;
@@ -217,11 +247,11 @@ impl Shared {
     }
 }
 
-/// Renews the lease; fences the node when renewals stall; re-registers when
-/// the lease is gone. Refreshes the node record (free NVMe) every 30 s.
+/// Renews the lease and registers again once it is lost; never stops the
+/// node (see the module docs). Refreshes the node record (free NVMe) every 30 s.
 async fn lease_loop(s: Arc<Shared>, mut lease: i64, mut stop: watch::Receiver<bool>) {
-    let fence_after = s.cfg.lease_ttl * 2 / 3;
     let mut last_ok = Instant::now();
+    let mut warned = false;
     let mut last_record = Instant::now();
     let mut keeper = None;
     let mut tick = tokio::time::interval(s.cfg.renew_every);
@@ -252,9 +282,10 @@ async fn lease_loop(s: Arc<Shared>, mut lease: i64, mut stop: watch::Receiver<bo
         match renewed {
             Some(true) => {
                 last_ok = Instant::now();
-                if s.lease.borrow().is_none() {
-                    s.lease.send_replace(Some(lease));
-                    s.wake.notify_one();
+                if warned {
+                    warned = false;
+                    tracing::info!(node = %s.cfg.node_id, "etcd lease renewed again");
+                    s.resync.notify_one();
                 }
                 if last_record.elapsed() > Duration::from_secs(30) {
                     last_record = Instant::now();
@@ -266,22 +297,28 @@ async fn lease_loop(s: Arc<Shared>, mut lease: i64, mut stop: watch::Receiver<bo
                 }
                 continue;
             }
-            Some(false) => last_ok = Instant::now() - s.cfg.lease_ttl * 2,
+            Some(false) => last_ok = Instant::now() - s.cfg.lease_ttl,
             None => keeper = None,
         }
-        if last_ok.elapsed() >= fence_after && s.lease.borrow().is_some() {
-            tracing::error!(node = %s.cfg.node_id, "cannot renew the etcd lease: fencing the node");
-            s.lease.send_replace(None);
-            s.wake.notify_one();
+        if !warned && last_ok.elapsed() >= s.cfg.lease_ttl / 3 {
+            // etcd may expire the lease before this node's clock says so: from
+            // the first stalled renewal on, distrust the cached assignments.
+            s.want_sync.fetch_add(1, Ordering::AcqRel);
+            warned = true;
+            tracing::warn!(node = %s.cfg.node_id,
+                "cannot renew the etcd lease; still serving the shards this node hosts");
         }
         if last_ok.elapsed() >= s.cfg.lease_ttl {
-            // The lease has expired (or will before we could renew it): start over.
+            // The lease is gone (or will be before a renewal could land).
+            s.want_sync.fetch_add(1, Ordering::AcqRel);
             match s.register().await {
                 Ok(l) => {
                     tracing::warn!(node = %s.cfg.node_id, lease = l, "re-registered under a new lease");
                     lease = l;
                     keeper = None;
                     last_ok = Instant::now();
+                    warned = false;
+                    s.resync.notify_one();
                 }
                 Err(e) => tracing::debug!(error = %e, "re-registration failed"),
             }
@@ -296,6 +333,7 @@ async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
     let relevant = |r: &ShardRecord| r.members().any(|m| m == me);
     loop {
         let run = async {
+            let generation = s.want_sync.load(Ordering::Acquire);
             let snap = s.meta.snapshot(&prefix).await?;
             let mut map = HashMap::new();
             for kv in &snap.kvs {
@@ -308,6 +346,7 @@ async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
                 }
             }
             *s.assignments.lock().unwrap() = Some(map);
+            s.synced.fetch_max(generation, Ordering::AcqRel);
             s.wake.notify_one();
             let mut w = s.meta.watch(&prefix, snap.revision + 1).await?;
             loop {
@@ -340,6 +379,7 @@ async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
             r = run => if let Err(e) = r {
                 tracing::warn!(error = %e, "shard watch failed; resyncing");
             },
+            _ = s.resync.notified() => continue,
             _ = stop.changed() => return,
         }
         tokio::select! {
@@ -385,6 +425,9 @@ struct Local {
     pending_release: HashMap<Key, ShardParams>,
     /// Open failures: when to try again.
     retry_at: HashMap<Key, (Instant, u32)>,
+    /// Shards another writer claimed (SlateDB `Fenced`), by the epoch this node
+    /// held: never reopened at that epoch.
+    fenced: HashMap<Key, u64>,
 }
 
 async fn reconcile_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
@@ -403,16 +446,7 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
     let node = &s.node;
     let lease = *s.lease.borrow();
     let Some(lease) = lease else {
-        // Fenced or unregistered: host nothing; keep the WALs for the reopen.
-        for sh in node.shards() {
-            if let Some(Err(e)) = node.close_shard(&sh.table_id, sh.shard_id()).await {
-                tracing::error!(table = %sh.table_id, shard = sh.shard_id(), error = %e,
-                    "closing a fenced shard failed; its WAL is kept");
-            }
-        }
-        local.reports.clear();
-        local.lease = None;
-        return;
+        return; // not registered yet
     };
     if local.lease != Some(lease) {
         // Reports under an older lease are gone with it.
@@ -422,7 +456,16 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
     let Some(assigned) = s.assignments.lock().unwrap().clone() else {
         return; // not synced yet
     };
+    // After a lost lease the cached view may predate a move: until a new
+    // snapshot only close shards (never open, reopen, delete WALs or report).
+    let fresh = s.synced.load(Ordering::Acquire) >= s.want_sync.load(Ordering::Acquire);
     let me = s.cfg.node_id.as_str();
+    // Shards whose new primary waits for this node to flush and withdraw.
+    let awaited: HashSet<Key> = assigned
+        .values()
+        .filter(|r| r.state == ShardState::Moving && r.handoff_from.as_deref() == Some(me))
+        .map(|r| (r.table_id.clone(), r.shard_id))
+        .collect();
     let mut desired: HashMap<Key, Desire> = HashMap::new();
     for r in assigned.values() {
         let key = (r.table_id.clone(), r.shard_id);
@@ -438,6 +481,20 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             }
             _ => {}
         }
+    }
+
+    // 0. Drop shards another writer claimed. Their WAL tail can never reach S3.
+    for sh in node.shards() {
+        if !sh.is_fenced().await {
+            continue;
+        }
+        let key = (sh.table_id.clone(), sh.shard_id());
+        tracing::error!(table = %sh.table_id, shard = sh.shard_id(), epoch = sh.epoch,
+            "another node took over this shard; dropping it and any writes not yet in S3");
+        let _ = node.close_shard(&key.0, key.1).await;
+        local.fenced.insert(key.clone(), sh.epoch);
+        local.pending_release.remove(&key);
+        finish_release(s, local, &key).await;
     }
 
     // 1. Close what this node must not host (any more, or at this epoch).
@@ -477,6 +534,19 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
                     finish_release(s, local, &key).await;
                 }
             }
+            Some(Err(e)) if is_fenced(&e) => {
+                tracing::error!(table = %key.0, shard = key.1,
+                    "another node took over this shard; dropping writes not yet in S3");
+                local.fenced.insert(key.clone(), p.epoch);
+                finish_release(s, local, &key).await;
+            }
+            Some(Err(e)) if releasing && fresh && !awaited.contains(&key) => {
+                // Nobody waits for this flush: the shard was handed over without
+                // this node, or deleted. Reopening to retry could fence the new owner.
+                tracing::error!(table = %key.0, shard = key.1, error = %e,
+                    "closing a released shard failed and no node waits for it; dropping its WAL");
+                finish_release(s, local, &key).await;
+            }
             Some(Err(e)) => {
                 tracing::error!(table = %key.0, shard = key.1, error = %e,
                     "closing shard failed; keeping its WAL and retrying");
@@ -494,10 +564,20 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         }
     }
 
+    if !fresh {
+        return;
+    }
+
     // 2. Retry releases whose flush failed: reopen from the WAL, close again.
     for (key, p) in std::mem::take(&mut local.pending_release) {
         if matches!(desired.get(&key), Some(Desire::Host(_))) {
             continue; // owned again: the open below replays the WAL
+        }
+        if !awaited.contains(&key) {
+            tracing::error!(table = %key.0, shard = key.1,
+                "no node waits for this release any more; dropping its WAL");
+            finish_release(s, local, &key).await;
+            continue;
         }
         let r = match node.open_shard(p.clone()).await {
             Ok(_) => node.close_shard(&key.0, key.1).await.unwrap_or(Ok(())),
@@ -505,6 +585,10 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         };
         match r {
             Ok(()) => finish_release(s, local, &key).await,
+            Err(e) if is_fenced(&e) => {
+                local.fenced.insert(key.clone(), p.epoch);
+                finish_release(s, local, &key).await;
+            }
             Err(e) => {
                 tracing::warn!(table = %key.0, shard = key.1, error = %e, "release still failing");
                 local.pending_release.insert(key, p);
@@ -529,9 +613,26 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
     }
 
     // 4. Open what this node must host.
+    local
+        .fenced
+        .retain(|k, e| matches!(desired.get(k), Some(Desire::Host(r)) if r.epoch <= *e));
     let mut opening = JoinSet::new();
     for (key, d) in &desired {
         let Desire::Host(r) = d else { continue };
+        if local.fenced.contains_key(key) {
+            // Assigned at the epoch another writer fenced: never open it again.
+            if !local
+                .reports
+                .get(key)
+                .is_some_and(|c| c.state == ReportState::Failed)
+            {
+                let why = format!("fenced by another writer at epoch {}", r.epoch);
+                tracing::error!(table = %r.table_name, shard = r.shard_id, "{why}; not reopening");
+                let role = r.role_of(me).unwrap_or(Role::Primary);
+                report(s, local, key, failed_report(me, key, r.epoch, role, &why)).await;
+            }
+            continue;
+        }
         if let Some(sh) = node.shard(&key.0, key.1) {
             // Settings that apply live.
             let ttl = r.default_ttl_sec.saturating_mul(1000);
@@ -614,6 +715,7 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         .filter(|k| {
             !want.contains_key(*k)
                 && !local.pending_release.contains_key(*k)
+                && !local.fenced.contains_key(*k)
                 && !(matches!(desired.get(*k), Some(Desire::Host(_)))
                     && local.retry_at.contains_key(*k))
         })
@@ -624,7 +726,15 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
     }
 }
 
-/// The shard is closed and flushed: drop its WAL and withdraw its report.
+fn is_fenced(e: &crate::error::NodeError) -> bool {
+    matches!(
+        e,
+        crate::error::NodeError::Storage(cheaptable_storage::StorageError::Fenced)
+    )
+}
+
+/// The shard is closed (flushed, or its tail abandoned): drop its WAL and
+/// withdraw its report.
 async fn finish_release(s: &Shared, local: &mut Local, key: &Key) {
     if let Err(e) = s.node.remove_wal(&key.0, key.1) {
         tracing::warn!(table = %key.0, shard = key.1, error = %e, "removing WAL directory failed");

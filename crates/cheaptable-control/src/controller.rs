@@ -880,7 +880,17 @@ impl Controller {
                 s.handoff_from = None;
             }
             let route_key = keys.route(&tr.tenant_id, &tr.table_name, s.shard_id);
-            let want = route_for(&s, st.grpc_addr(&s.primary_node_id));
+            // A primary whose lease lapsed may only be cut off from etcd and
+            // still serving: keep routing to its last known address.
+            let addr = match st.grpc_addr(&s.primary_node_id) {
+                "" => st
+                    .routes
+                    .get(&route_key)
+                    .filter(|r| r.value.primary_node_id == s.primary_node_id)
+                    .map_or("", |r| r.value.primary_grpc_addr.as_str()),
+                a => a,
+            };
+            let want = route_for(&s, addr);
             let shard_changed = s != v.value;
             let route_changed = st.routes.get(&route_key).map(|r| &r.value) != Some(&want);
             if shard_changed || route_changed {

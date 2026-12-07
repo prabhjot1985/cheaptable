@@ -30,3 +30,7 @@ CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integratio
 * `admin.rs` – `CreateTable` idempotency / validation / quotas / dedicated pools, List paging,
   `UpdateTable` propagation to nodes, delete semantics, provisioning timeout (`FAILED` +
   teardown + GC record), leader failover and follower redirects
+* `partition.rs` – a node cut off from etcd (TCP relay `EtcdLink`) keeps serving reads and
+  writes past its lease and re-registers on reconnect; once its shard is drained to another
+  node, SlateDB fences it out, it drops the shard while still cut off, and after reconnecting
+  never reopens or reports it

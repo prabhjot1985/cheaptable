@@ -1,0 +1,206 @@
+//! A node cut off from etcd keeps serving what it hosts (etcd loss is not a
+//! data-plane outage), and lets go of a shard only once another node took it
+//! over: SlateDB fences it out, and after reconnecting it never reopens the
+//! shard or reports it again.
+
+use std::time::Duration;
+
+use cheaptable_integration_tests::*;
+use cheaptable_meta::NodeRecord;
+use cheaptable_proto::v1 as pb;
+use pb::data_plane_client::DataPlaneClient;
+
+async fn write_rows(r: &Router<'_>, n: i64, base: i64) {
+    for i in 0..n {
+        r.upsert(&format!("pk{i}"), "row", base + i).await.unwrap();
+    }
+}
+
+async fn check_rows(r: &Router<'_>, n: i64, base: i64) {
+    for i in 0..n {
+        assert_eq!(
+            r.get(&format!("pk{i}"), "row").await.unwrap(),
+            Some(base + i),
+            "pk{i}"
+        );
+    }
+}
+
+async fn registered(c: &Cluster, id: &str) -> bool {
+    c.meta
+        .get::<NodeRecord>(&c.meta.keys().node(id))
+        .await
+        .unwrap()
+        .is_some()
+}
+
+async fn wait_registered(c: &Cluster, id: &str, want: bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while registered(c, id).await != want {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{id} registered != {want}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_cut_off_from_etcd_keeps_serving() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    c.start_controller("ctl-1").await;
+    let link = c.start_linked_node("az-a-1", "az-a").await;
+    wait_registered(&c, "az-a-1", true).await;
+    let mut admin = c.admin().await;
+    let t = admin
+        .create_table(create_req("t1", "solo", DurabilityMode::NonHaSingleNode, 2))
+        .await
+        .unwrap()
+        .into_inner();
+    let before = c.shards(&t.table_id).await;
+    let r = Router::new(&c, "t1", "solo");
+    write_rows(&r, 20, 0).await;
+
+    // Cut for longer than the 3 s lease: etcd forgets the node.
+    link.cut();
+    wait_registered(&c, "az-a-1", false).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(c.nodes["az-a-1"].node.shards().len(), 2, "still hosting");
+    // Reads and writes keep working; the routes still name the node.
+    check_rows(&r, 20, 0).await;
+    write_rows(&r, 20, 100).await;
+    check_rows(&r, 20, 100).await;
+
+    // Reconnected: registers again and reports its shards, unchanged.
+    link.heal();
+    wait_registered(&c, "az-a-1", true).await;
+    let meta = c.meta.clone();
+    let reports: Vec<String> = before
+        .iter()
+        .map(|s| meta.keys().report("az-a-1", &s.table_id, s.shard_id))
+        .collect();
+    wait_until("shard reports", Duration::from_secs(15), || {
+        let (meta, reports) = (meta.clone(), reports.clone());
+        async move {
+            for k in &reports {
+                if meta
+                    .get::<cheaptable_meta::ShardReport>(k)
+                    .await
+                    .unwrap()
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+            true
+        }
+    })
+    .await;
+    assert_eq!(c.shards(&t.table_id).await, before);
+    check_rows(&r, 20, 100).await;
+    drop(r);
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cut_off_node_lets_go_once_its_shard_moved() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    c.start_controller("ctl-1").await;
+    let link = c.start_linked_node("az-a-1", "az-a").await;
+    wait_registered(&c, "az-a-1", true).await;
+    let mut admin = c.admin().await;
+    let t = admin
+        .create_table(create_req("t1", "solo", DurabilityMode::NonHaSingleNode, 1))
+        .await
+        .unwrap()
+        .into_inner();
+    let r = Router::new(&c, "t1", "solo");
+    write_rows(&r, 20, 0).await;
+    for s in c.nodes["az-a-1"].node.shards() {
+        s.flush().await.unwrap();
+    }
+    drop(r);
+    let old = c.shards(&t.table_id).await.remove(0);
+    c.start_node("az-b-1", "az-b").await;
+    let r = Router::new(&c, "t1", "solo");
+    wait_registered(&c, "az-b-1", true).await;
+
+    // The operator drains the node it believes dead.
+    link.cut();
+    wait_registered(&c, "az-a-1", false).await;
+    let mut ops = c.cluster_admin().await;
+    let res = ops
+        .drain_node(pb::DrainNodeRequest {
+            node_id: "az-a-1".into(),
+            timeout_sec: 30,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(res.complete, "{res:?}");
+    let new = c.shards(&t.table_id).await.remove(0);
+    assert_eq!(new.primary_node_id, "az-b-1");
+    assert_eq!(new.epoch, old.epoch + 1);
+    check_rows(&r, 20, 0).await;
+    write_rows(&r, 20, 100).await;
+
+    // Still cut off, the old node is fenced out by the new owner and drops
+    // the shard on its own.
+    let a = std::sync::Arc::clone(&c.nodes["az-a-1"].node);
+    wait_until(
+        "the old owner to drop the shard",
+        Duration::from_secs(15),
+        || {
+            let a = std::sync::Arc::clone(&a);
+            async move { a.shards().is_empty() }
+        },
+    )
+    .await;
+    let mut direct = DataPlaneClient::connect(format!("http://{}", c.nodes["az-a-1"].addr()))
+        .await
+        .unwrap();
+    let stale = direct
+        .upsert(pb::WriteEntityRequest {
+            tenant: tenant("t1"),
+            route: Some(pb::ShardRoute {
+                table_id: old.table_id.clone(),
+                shard_id: old.shard_id,
+                expected_epoch: old.epoch,
+            }),
+            entity: Some(entity("pk0", "row", -1)),
+            if_match: None,
+            upsert_mode: 0,
+        })
+        .await;
+    assert!(stale.is_err(), "the old owner must refuse writes");
+
+    // Reconnected: it neither reopens the shard (which would fence the new
+    // owner) nor reports it.
+    link.heal();
+    wait_registered(&c, "az-a-1", true).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(c.nodes["az-a-1"].node.shards().is_empty());
+    let report = c
+        .meta
+        .get::<cheaptable_meta::ShardReport>(&c.meta.keys().report(
+            "az-a-1",
+            &old.table_id,
+            old.shard_id,
+        ))
+        .await
+        .unwrap();
+    assert!(report.is_none(), "{report:?}");
+    let b = c.nodes["az-b-1"]
+        .node
+        .shard(&old.table_id, old.shard_id)
+        .unwrap();
+    assert!(!b.is_fenced().await);
+    assert!(b.failure().is_none());
+    check_rows(&r, 20, 100).await;
+    write_rows(&r, 20, 200).await;
+    check_rows(&r, 20, 200).await;
+    drop(r);
+    c.shutdown().await;
+}

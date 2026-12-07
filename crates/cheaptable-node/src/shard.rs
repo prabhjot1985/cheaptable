@@ -225,6 +225,12 @@ impl Shard {
         self.applied.borrow().failed.clone()
     }
 
+    /// Another writer claimed the shard's SlateDB manifest: this handle can
+    /// never write again, and reopening would fence that writer in turn.
+    pub async fn is_fenced(&self) -> bool {
+        self.store.state().await == cheaptable_storage::ShardState::Fenced
+    }
+
     pub async fn is_closed(&self) -> bool {
         *self.gate.read().await
     }
