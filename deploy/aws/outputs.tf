@@ -4,6 +4,7 @@ output "deploy" {
     cell_id       = var.cell_id
     region        = var.aws_region
     ssm_prefix    = local.ssm_prefix
+    workloads_ssm = local.workloads_ssm
     zone          = local.zone_name
     controller_id = aws_instance.node["controller-0"].id
     data_bucket   = aws_s3_bucket.data.bucket

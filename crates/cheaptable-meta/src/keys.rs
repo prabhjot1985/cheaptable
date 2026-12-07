@@ -9,6 +9,7 @@
 //! | `nodes/<node_id>` | [`NodeRecord`](crate::NodeRecord) | node lease (3 s) |
 //! | `drains/<node_id>` | [`DrainRecord`](crate::DrainRecord) | none: survives restarts |
 //! | `tenants/<tenant_id>` | [`TenantRecord`](crate::TenantRecord) | none |
+//! | `apikeys/<tenant_id>/<key_id>` | [`ApiKeyRecord`](crate::ApiKeyRecord) | none |
 //! | `tables/<tenant_id>/<table_name>` | [`TableRecord`](crate::TableRecord) | none |
 //! | `shards/<table_id>/<shard_id>` | [`ShardRecord`](crate::ShardRecord) | none |
 //! | `routing/<tenant_id>/<table_name>/<shard_id>` | [`RoutingEntry`](crate::RoutingEntry) | none |
@@ -68,8 +69,21 @@ impl Keys {
         format!("{}/drains/{node_id}", self.root)
     }
 
+    pub fn tenants(&self) -> String {
+        format!("{}/tenants/", self.root)
+    }
     pub fn tenant(&self, tenant_id: &str) -> String {
         format!("{}/tenants/{tenant_id}", self.root)
+    }
+
+    pub fn api_keys(&self) -> String {
+        format!("{}/apikeys/", self.root)
+    }
+    pub fn tenant_api_keys(&self, tenant_id: &str) -> String {
+        format!("{}/apikeys/{tenant_id}/", self.root)
+    }
+    pub fn api_key(&self, tenant_id: &str, key_id: &str) -> String {
+        format!("{}/apikeys/{tenant_id}/{key_id}", self.root)
     }
 
     pub fn tables(&self) -> String {
@@ -133,6 +147,7 @@ impl Keys {
             "nodes" => KeyKind::Node,
             "drains" => KeyKind::Drain,
             "tenants" => KeyKind::Tenant,
+            "apikeys" => KeyKind::ApiKey,
             "tables" => KeyKind::Table,
             "shards" => KeyKind::Shard,
             "routing" => KeyKind::Route,
@@ -150,6 +165,7 @@ pub enum KeyKind {
     Node,
     Drain,
     Tenant,
+    ApiKey,
     Table,
     Shard,
     Route,
@@ -190,6 +206,8 @@ mod tests {
         );
         assert_eq!(k.report("n1", "tid", 0), "/cheaptable/v1/reports/n1/tid/0");
         assert_eq!(k.kind(&k.report("n", "t", 0)), Some(KeyKind::Report));
+        assert_eq!(k.api_key("t", "k1"), "/cheaptable/v1/apikeys/t/k1");
+        assert_eq!(k.kind(&k.api_key("t", "k1")), Some(KeyKind::ApiKey));
         assert_eq!(
             k.kind("/cheaptable/v1/control/leader/694d"),
             Some(KeyKind::Leader)

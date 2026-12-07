@@ -1,7 +1,10 @@
-# valkv-apg: the public edge (spec §7), behind the NLB on 80/443, in its etcd
-# shard-aware mode. NOT in SERVICES until that mode ships
-# (github.com/VALKV-LABS/valkv-apg/issues/17, milestone M4): deploy it alone
-# with `make deploy SVC=valkv-apg` once it does.
+# valkv-apg: the public edge (spec §7), behind the NLB on 80/443, in etcd
+# mode. cheaptable-control's leader writes its configuration (tenants as
+# workspaces, API keys, routes, one shard map per table) under
+# APG_ETCD_PREFIX; every proxy follows it and keeps a copy in fjall, so a
+# restart serves at once, even with etcd down. Certificates are ordered by one
+# proxy at a time (an etcd lease per name) and shared, sealed with
+# APG_SECRET_KEY, through etcd.
 #
 # One per edge node (static ports): replicas = the edge node count.
 
@@ -59,7 +62,7 @@ min_healthy_time = "20s"
 [env]
 APG_CONFIG_SOURCE      = "etcd"
 APG_ETCD_ENDPOINTS     = "{{ETCD_ENDPOINTS}}"
-APG_ETCD_PREFIX        = "/cheaptable/v1/"
+APG_ETCD_PREFIX        = "{{APG_ETCD_PREFIX}}"
 APG_LISTEN_HTTPS       = "0.0.0.0:443"
 APG_LISTEN_HTTP        = "0.0.0.0:80"
 APG_NODE_ID            = "${node.id}"
@@ -68,3 +71,7 @@ APG_TRUSTED_PROXIES    = "{{VPC_CIDR}}"
 APG_ACME_EMAIL         = "{{ACME_EMAIL}}"
 APG_ACME_DIRECTORY_URL = "{{ACME_DIRECTORY_URL}}"
 APG_LOG_FORMAT         = "json"
+
+[secrets]
+# Same on every proxy (Terraform: <workloads>/apg/secret_key).
+APG_SECRET_KEY = "ssm:{{WORKLOADS_SSM}}/apg/secret_key"

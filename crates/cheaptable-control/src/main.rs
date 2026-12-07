@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use anyhow::Context;
+use cheaptable_control::apg::{ApgConfig, UpstreamTls};
 use cheaptable_control::service::serve;
 use cheaptable_control::{Controller, ControllerConfig, ControllerHandle};
 use cheaptable_meta::{DEFAULT_ROOT, MetaStore};
@@ -23,6 +25,8 @@ struct Args {
     /// Root of the cluster's etcd keys.
     #[arg(long, env = "CT_ETCD_PREFIX", default_value = DEFAULT_ROOT)]
     etcd_prefix: String,
+    #[command(flatten)]
+    tls: cheaptable_net::TlsArgs,
     /// Admin + ClusterAdmin gRPC and `/healthz`. Port 0 picks a free port.
     #[arg(long, env = "CT_LISTEN", default_value = "0.0.0.0:7300")]
     listen: SocketAddr,
@@ -42,6 +46,33 @@ struct Args {
     /// Shard quota for tenants without their own (unlimited when unset).
     #[arg(long, env = "CT_DEFAULT_MAX_SHARDS")]
     default_max_shards: Option<u32>,
+    /// Publish the proxy configuration for valkv-apg (etcd mode) under this
+    /// prefix: the proxies' APG_ETCD_PREFIX. Off when unset.
+    #[arg(long, env = "CT_APG_PREFIX")]
+    apg_prefix: Option<String>,
+    /// Tenant `T` is served at `T.<this>`.
+    #[arg(long, env = "CT_APG_BASE_DOMAIN")]
+    apg_base_domain: Option<String>,
+    /// Tenant host certificates at the proxy: `acme` (one wildcard by DNS-01),
+    /// `http01` (one per tenant by HTTP-01) or `none` (TLS ends in front).
+    #[arg(long, env = "CT_APG_BASE_DOMAIN_TLS", default_value = "acme",
+          value_parser = ["acme", "http01", "none"])]
+    apg_base_domain_tls: String,
+    /// Proxies sharing the traffic: tenant rate quotas are divided by it.
+    #[arg(long, env = "CT_APG_PROXY_COUNT", default_value_t = 1)]
+    apg_proxy_count: u32,
+    /// How long a proxy waits for a moved shard map on a stale answer.
+    #[arg(long, env = "CT_APG_FAILOVER_WAIT_MS", default_value_t = 1000)]
+    apg_failover_wait_ms: u64,
+    /// The proxy reaches nodes and controllers over TLS (https).
+    #[arg(long, env = "CT_APG_UPSTREAM_TLS")]
+    apg_upstream_tls: bool,
+    /// apg `ca_certificate` resource id that signs node certificates.
+    #[arg(long, env = "CT_APG_UPSTREAM_CA")]
+    apg_upstream_ca: Option<String>,
+    /// apg `certificate` resource id the proxy presents to nodes (mTLS).
+    #[arg(long, env = "CT_APG_CLIENT_CERT")]
+    apg_client_cert: Option<String>,
 }
 
 async fn shutdown_signal() {
@@ -78,11 +109,34 @@ async fn main() -> anyhow::Result<()> {
             local.to_string()
         }
     });
-    let mut cfg = ControllerConfig::new(&args.controller_id, format!("http://{advertise}"));
+    let tls = args.tls.load().context("internal TLS")?;
+    let mut cfg = ControllerConfig::new(
+        &args.controller_id,
+        cheaptable_net::url(&advertise, tls.as_deref()),
+    );
+    cfg.tls = tls;
     cfg.create_timeout = Duration::from_millis(args.create_timeout_ms);
     cfg.election_ttl = Duration::from_secs(args.election_ttl_sec);
     cfg.default_quotas.max_tables = args.default_max_tables;
     cfg.default_quotas.max_shards = args.default_max_shards;
+    let base = args.apg_base_domain.as_ref().filter(|b| !b.is_empty());
+    if args.apg_prefix.is_some() && base.is_none() {
+        tracing::warn!(
+            "CT_APG_PREFIX is set but CT_APG_BASE_DOMAIN is not: not publishing the proxy configuration"
+        );
+    }
+    if let (Some(prefix), Some(base)) = (&args.apg_prefix, base) {
+        let mut a = ApgConfig::new(prefix, base);
+        a.base_domain_tls = args.apg_base_domain_tls.clone();
+        a.proxy_count = args.apg_proxy_count.max(1);
+        a.failover_wait_ms = args.apg_failover_wait_ms;
+        a.upstream = UpstreamTls {
+            enabled: args.apg_upstream_tls,
+            ca_certificate: args.apg_upstream_ca.clone(),
+            client_certificate: args.apg_client_cert.clone(),
+        };
+        cfg.apg = Some(a);
+    }
 
     let handle = ControllerHandle::spawn(Controller::new(meta, cfg));
     // Tests and scripts wait for this line (it carries the real port for `:0`).

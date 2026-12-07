@@ -23,3 +23,7 @@ anyhow.workspace = true
 uuid.workspace = true
 tempfile.workspace = true
 tracing-subscriber.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+cheaptable-net.workspace = true
+rcgen.workspace = true

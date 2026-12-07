@@ -39,6 +39,14 @@ pub struct NodeOptions {
     /// A client write gets `UNAVAILABLE` (outcome unknown) after this long;
     /// the write itself carries on.
     pub write_timeout: Duration,
+    /// How long a request routed at an epoch this node does not serve yet
+    /// waits for the shard to open at it (see [`crate::routing`]).
+    pub route_wait: Duration,
+    /// Data-plane requests running at once; beyond it they queue per tenant
+    /// and are let in fairly ([`crate::admission`]).
+    pub max_inflight: usize,
+    /// Mutual TLS on the node's listeners and to its peers; plain text when unset.
+    pub tls: Option<Arc<cheaptable_net::InternalTls>>,
 }
 
 impl NodeOptions {
@@ -50,6 +58,9 @@ impl NodeOptions {
             maintenance_interval: Duration::from_secs(1),
             repl: ReplConfig::default(),
             write_timeout: Duration::from_secs(10),
+            route_wait: Duration::from_secs(1),
+            max_inflight: 512,
+            tls: None,
         }
     }
 }
@@ -58,6 +69,9 @@ impl NodeOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardParams {
     pub tenant_id: String,
+    /// The table's name, as clients address it (REST paths, the proxy's shard
+    /// map); the table id for a static config.
+    pub table_name: String,
     pub table_id: String,
     pub range: ShardRange,
     pub epoch: u64,
@@ -86,6 +100,12 @@ pub struct Node {
     node_id: OnceLock<String>,
     /// Shards released through `NodeControl.ReleaseShards`.
     release_floor: Mutex<HashMap<ShardKey, Floor>>,
+    /// Bumped whenever a shard starts being served (requests wait on it).
+    opened: tokio::sync::watch::Sender<u64>,
+    /// The epoch each shard was last closed at, so a request routed at it is
+    /// refused at once instead of waiting for a reopen that will not come.
+    closed: Mutex<HashMap<ShardKey, u64>>,
+    admission: Arc<crate::admission::Admission>,
 }
 
 /// A released shard is not opened below `epoch`, unless a read of etcd that
@@ -115,11 +135,12 @@ impl Node {
         opts: NodeOptions,
     ) -> Arc<Node> {
         let every = opts.maintenance_interval;
+        let max_inflight = opts.max_inflight;
         let node = Arc::new(Node {
             shards: RwLock::new(HashMap::new()),
             backups: RwLock::new(HashMap::new()),
             transitions: Mutex::new(HashMap::new()),
-            peers: Arc::new(PeerDirectory::default()),
+            peers: Arc::new(PeerDirectory::new(opts.tls.clone())),
             killed: AtomicBool::new(false),
             object_store,
             cache,
@@ -127,6 +148,9 @@ impl Node {
             maintenance: Mutex::new(None),
             node_id: OnceLock::new(),
             release_floor: Mutex::new(HashMap::new()),
+            opened: tokio::sync::watch::Sender::new(0),
+            admission: crate::admission::Admission::new(max_inflight),
+            closed: Mutex::new(HashMap::new()),
         });
         node.spawn_maintenance(every);
         node
@@ -150,6 +174,7 @@ impl Node {
             for id in ids {
                 let params = ShardParams {
                     tenant_id: t.tenant_id.clone(),
+                    table_name: t.table_id.clone(),
                     table_id: t.table_id.clone(),
                     range: ranges[id as usize],
                     epoch: t.epoch,
@@ -306,6 +331,7 @@ impl Node {
         let Some(sh) = hosted_below else {
             return Ok(Released::NotHosted);
         };
+        self.note_closed(&key, sh.epoch);
         let Err(e) = sh.close().await else {
             return Ok(Released::Flushed);
         };
@@ -325,8 +351,42 @@ impl Node {
         Err(e)
     }
 
+    /// Fair admission of data-plane requests across tenants.
+    pub fn admission(&self) -> &Arc<crate::admission::Admission> {
+        &self.admission
+    }
+
     pub fn options(&self) -> &NodeOptions {
         &self.opts
+    }
+
+    /// Changes whenever a shard starts being served.
+    pub fn subscribe_shards(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.opened.subscribe()
+    }
+
+    fn note_closed(&self, key: &ShardKey, epoch: u64) {
+        let mut closed = self.closed.lock().unwrap();
+        let e = closed.entry(key.clone()).or_default();
+        *e = (*e).max(epoch);
+    }
+
+    /// The epoch the shard was last closed at here, if it was.
+    pub fn closed_at(&self, table_id: &str, shard_id: u32) -> Option<u64> {
+        self.closed
+            .lock()
+            .unwrap()
+            .get(&(table_id.to_owned(), shard_id))
+            .copied()
+    }
+
+    /// The newest epoch this node knows the shard at without serving it: as
+    /// a backup, or the epoch it released the shard for. 0: none.
+    pub fn newer_epoch(&self, table_id: &str, shard_id: u32) -> u64 {
+        let backup = self
+            .backup(table_id, shard_id)
+            .map_or(0, |b| b.accepted_epoch());
+        backup.max(self.release_floor(table_id, shard_id).unwrap_or(0))
     }
 
     pub fn wal_root(&self) -> &Path {
@@ -384,6 +444,7 @@ impl Node {
         };
         let spec = ShardSpec {
             tenant_id: p.tenant_id,
+            table_name: p.table_name,
             table_id: p.table_id,
             range: p.range,
             epoch: p.epoch,
@@ -416,6 +477,7 @@ impl Node {
                 key.0, key.1
             )));
         }
+        self.opened.send_modify(|n| *n += 1);
         Ok(shard)
     }
 
@@ -425,6 +487,7 @@ impl Node {
         let key = (table_id.to_owned(), shard_id);
         let _t = self.lock_key(&key).await;
         let shard = self.shards.write().unwrap().remove(&key)?;
+        self.note_closed(&key, shard.epoch);
         Some(shard.close().await)
     }
 
@@ -649,6 +712,7 @@ mod tests {
     fn params(epoch: u64) -> ShardParams {
         ShardParams {
             tenant_id: "t1".into(),
+            table_name: "tbl".into(),
             table_id: "tbl".into(),
             range: split_ranges(1).unwrap()[0],
             epoch,

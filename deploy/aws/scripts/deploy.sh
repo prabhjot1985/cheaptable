@@ -60,6 +60,7 @@ load_values() {
   if outputs="$("$TF" -chdir="$TF_DIR" output -json deploy 2>/dev/null)" && [[ -n "$outputs" && "$outputs" != null ]]; then
     eval "$(jq -r '{
         CELL_ID: .cell_id, REGION: .region, SSM_PREFIX: .ssm_prefix, ZONE: .zone,
+        WORKLOADS_SSM: .workloads_ssm,
         CONTROLLER_ID: .controller_id, DATA_BUCKET: .data_bucket, ECR: .ecr_registry,
         ECR_PREFIX: .ecr_prefix, ARCH: .architecture, VPC_CIDR: .vpc_cidr,
         ETCD_ENDPOINTS: .etcd_endpoints, ETCD_INITIAL_CLUSTER: .etcd_initial_cluster,
@@ -67,7 +68,7 @@ load_values() {
         EDGE_REPLICAS: .edge_replicas
       } | to_entries[] | "export \(.key)=\(.value | tostring | @sh)"' <<<"$outputs")"
   elif [[ "$command" == render ]]; then
-    for name in CELL_ID REGION SSM_PREFIX ZONE CONTROLLER_ID DATA_BUCKET ECR ECR_PREFIX ARCH VPC_CIDR \
+    for name in CELL_ID REGION SSM_PREFIX WORKLOADS_SSM ZONE CONTROLLER_ID DATA_BUCKET ECR ECR_PREFIX ARCH VPC_CIDR \
                 ETCD_ENDPOINTS ETCD_INITIAL_CLUSTER CONTROL_ENDPOINT STORAGE_REPLICAS EDGE_REPLICAS; do
       [[ -n "${!name+set}" ]] || export "$name=<$name: after apply>"
     done

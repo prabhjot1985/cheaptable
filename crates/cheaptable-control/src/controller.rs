@@ -93,6 +93,10 @@ pub struct ControllerConfig {
     pub failover_lease_wait: Duration,
     /// Replace a backup whose node has been down this long.
     pub heal_grace: Duration,
+    /// Publish the proxy configuration for `valkv-apg` (etcd mode).
+    pub apg: Option<crate::apg::ApgConfig>,
+    /// Mutual TLS on the listener and to nodes; plain text when unset.
+    pub tls: Option<Arc<cheaptable_net::InternalTls>>,
 }
 
 impl ControllerConfig {
@@ -112,6 +116,8 @@ impl ControllerConfig {
             fence_retry: Duration::from_millis(200),
             failover_lease_wait: Duration::from_millis(600),
             heal_grace: Duration::from_secs(30),
+            apg: None,
+            tls: None,
         }
     }
 }
@@ -129,30 +135,30 @@ enum Write {
 
 /// Writes that must apply together, under their guards.
 #[derive(Default)]
-struct Unit {
+pub(crate) struct Unit {
     guards: Vec<Guard>,
     writes: Vec<Write>,
 }
 
 impl Unit {
-    fn absent(mut self, key: &str) -> Self {
+    pub(crate) fn absent(mut self, key: &str) -> Self {
         self.guards.push(Guard::Absent(key.to_owned()));
         self
     }
-    fn unchanged<T>(mut self, v: &Versioned<T>) -> Self {
+    pub(crate) fn unchanged<T>(mut self, v: &Versioned<T>) -> Self {
         self.guards
             .push(Guard::Unchanged(v.key.clone(), v.mod_revision));
         self
     }
-    fn put<T: Serialize>(mut self, key: &str, value: &T) -> Self {
+    pub(crate) fn put<T: Serialize>(mut self, key: &str, value: &T) -> Self {
         self.writes.push(Write::Put(key.to_owned(), encode(value)));
         self
     }
-    fn delete(mut self, key: &str) -> Self {
+    pub(crate) fn delete(mut self, key: &str) -> Self {
         self.writes.push(Write::Delete(key.to_owned()));
         self
     }
-    fn delete_prefix(mut self, prefix: &str) -> Self {
+    pub(crate) fn delete_prefix(mut self, prefix: &str) -> Self {
         self.writes.push(Write::DeletePrefix(prefix.to_owned()));
         self
     }
@@ -228,8 +234,9 @@ pub struct Controller {
     meta: MetaStore,
     cfg: ControllerConfig,
     leader: watch::Sender<Option<Fence>>,
-    lock: tokio::sync::Mutex<()>,
+    pub(crate) lock: tokio::sync::Mutex<()>,
     kick: Notify,
+    apg_kick: Notify,
     /// Last pass's reasons why shards could not leave draining nodes.
     drain_errors: Mutex<HashMap<String, Vec<String>>>,
     /// `NodeControl.ReleaseShards` calls of graceful drains. In memory: a new
@@ -250,6 +257,7 @@ impl Controller {
             leader: watch::Sender::new(None),
             lock: tokio::sync::Mutex::new(()),
             kick: Notify::new(),
+            apg_kick: Notify::new(),
             drain_errors: Mutex::new(HashMap::new()),
             releases: Mutex::new(HashMap::new()),
             fences: Mutex::new(HashMap::new()),
@@ -288,7 +296,16 @@ impl Controller {
         self.kick.notified().await
     }
 
-    fn fence(&self) -> Result<Fence> {
+    /// Asks the proxy-configuration publisher to run now.
+    pub fn kick_apg(&self) {
+        self.apg_kick.notify_one();
+    }
+
+    pub(crate) async fn apg_kicked(&self) {
+        self.apg_kick.notified().await
+    }
+
+    pub(crate) fn fence(&self) -> Result<Fence> {
         self.leader.borrow().clone().ok_or(ControlError::NotLeader {
             leader_endpoint: None,
         })
@@ -310,7 +327,7 @@ impl Controller {
 
     // ---- transactions ----
 
-    async fn commit(&self, fence: &Fence, units: Vec<Unit>) -> Result<Option<i64>> {
+    pub(crate) async fn commit(&self, fence: &Fence, units: Vec<Unit>) -> Result<Option<i64>> {
         let mut rev = None;
         let mut batch: Vec<Unit> = vec![];
         let mut size = 1;
@@ -352,7 +369,7 @@ impl Controller {
     }
 
     /// A guarded txn failed: did we lose leadership, or did data change under us?
-    async fn lost_or_conflict(&self, fence: &Fence) -> ControlError {
+    pub(crate) async fn lost_or_conflict(&self, fence: &Fence) -> ControlError {
         let still = match self.meta.client().get(fence.key.as_str(), None).await {
             Ok(r) => r
                 .kvs()
@@ -951,7 +968,7 @@ impl Controller {
     ) -> HashMap<(String, u32), std::result::Result<(), String>> {
         tracing::info!(%node, %addr, shards = shards.len(), "asking node to release shards");
         let call = async {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            let ch = cheaptable_net::endpoint(addr, self.cfg.tls.as_deref())
                 .map_err(|e| e.to_string())?
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(self.cfg.release_timeout)
@@ -1380,7 +1397,7 @@ impl Controller {
     ) -> std::result::Result<(u64, u64), String> {
         let (table_id, shard_id, epoch) = key;
         let call = async {
-            let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+            let ch = cheaptable_net::endpoint(addr, self.cfg.tls.as_deref())
                 .map_err(|e| e.to_string())?
                 .connect_timeout(self.cfg.fence_timeout)
                 .timeout(self.cfg.fence_timeout)

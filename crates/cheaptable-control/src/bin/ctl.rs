@@ -4,6 +4,8 @@
 //! cheaptable-ctl create-table --tenant dev --table orders --mode ha --shards 6
 //! cheaptable-ctl shard-map --tenant dev --table orders
 //! cheaptable-ctl drain-node node-1 --timeout 60
+//! cheaptable-ctl create-tenant acme --max-wcu 500 --max-rcu 2000
+//! cheaptable-ctl create-api-key acme --role read-write
 //! ```
 //!
 //! Write calls that reach a follower are retried once against the leader it
@@ -16,6 +18,7 @@ use cheaptable_proto::v1 as pb;
 use clap::{Parser, Subcommand, ValueEnum};
 use pb::admin_client::AdminClient;
 use pb::cluster_admin_client::ClusterAdminClient;
+use pb::tenant_admin_client::TenantAdminClient;
 use tonic::transport::Channel;
 
 #[derive(Debug, Parser)]
@@ -28,6 +31,8 @@ struct Cli {
         default_value = "http://127.0.0.1:7300"
     )]
     control: String,
+    #[command(flatten)]
+    tls: cheaptable_net::TlsArgs,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -44,8 +49,144 @@ enum Sync {
     Buffered,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Role {
+    ReadOnly,
+    ReadWrite,
+    TenantAdmin,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Tier {
+    Shared,
+    Dedicated,
+}
+
+/// Tenant limits; unset = unlimited. Rates are per second for the whole fleet.
+#[derive(Debug, Clone, clap::Args)]
+struct QuotaArgs {
+    #[arg(long)]
+    max_tables: Option<u32>,
+    #[arg(long)]
+    max_shards: Option<u32>,
+    /// Write requests per second.
+    #[arg(long)]
+    max_wcu: Option<u32>,
+    /// Read requests per second.
+    #[arg(long)]
+    max_rcu: Option<u32>,
+    #[arg(long)]
+    max_bytes_per_sec: Option<u64>,
+    #[arg(long)]
+    max_concurrent_inflight: Option<u32>,
+    /// Unflushed bytes per node for the tenant (recorded; enforced by nodes later).
+    #[arg(long)]
+    max_memtable_bytes: Option<u64>,
+}
+
+impl QuotaArgs {
+    fn pb(&self) -> pb::TenantQuotas {
+        pb::TenantQuotas {
+            max_tables: self.max_tables,
+            max_shards: self.max_shards,
+            max_wcu: self.max_wcu,
+            max_rcu: self.max_rcu,
+            max_bytes_per_sec: self.max_bytes_per_sec,
+            max_concurrent_inflight: self.max_concurrent_inflight,
+            max_memtable_bytes: self.max_memtable_bytes,
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.max_tables.is_some()
+            || self.max_shards.is_some()
+            || self.max_wcu.is_some()
+            || self.max_rcu.is_some()
+            || self.max_bytes_per_sec.is_some()
+            || self.max_concurrent_inflight.is_some()
+            || self.max_memtable_bytes.is_some()
+    }
+}
+
+/// Bearer tokens from the tenant's identity provider.
+#[derive(Debug, Clone, clap::Args)]
+struct JwtArgs {
+    #[arg(long, requires = "jwt_jwks_url")]
+    jwt_issuer: Option<String>,
+    #[arg(long, requires = "jwt_issuer")]
+    jwt_jwks_url: Option<String>,
+    #[arg(long = "jwt-audience")]
+    jwt_audiences: Vec<String>,
+    /// The claim naming the token's role (readonly, readwrite, admin).
+    #[arg(long, default_value = "ct_role")]
+    jwt_role_claim: String,
+}
+
+impl JwtArgs {
+    fn pb(&self) -> Option<pb::JwtConfig> {
+        Some(pb::JwtConfig {
+            issuer: self.jwt_issuer.clone()?,
+            jwks_url: self.jwt_jwks_url.clone()?,
+            audiences: self.jwt_audiences.clone(),
+            role_claim: self.jwt_role_claim.clone(),
+        })
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    CreateTenant {
+        tenant_id: String,
+        #[arg(long, value_enum, default_value = "shared")]
+        tier: Tier,
+        #[command(flatten)]
+        quotas: QuotaArgs,
+        #[arg(long, default_value = "")]
+        kms_key_arn: String,
+        #[command(flatten)]
+        jwt: JwtArgs,
+    },
+    GetTenant {
+        tenant_id: String,
+    },
+    ListTenants,
+    /// Changes what is given; `--max-*` replace all quotas.
+    UpdateTenant {
+        tenant_id: String,
+        #[arg(long, value_enum)]
+        tier: Option<Tier>,
+        #[arg(long, conflicts_with = "resume")]
+        suspend: bool,
+        #[arg(long)]
+        resume: bool,
+        #[command(flatten)]
+        quotas: QuotaArgs,
+        #[command(flatten)]
+        jwt: JwtArgs,
+        #[arg(long)]
+        clear_jwt: bool,
+    },
+    DeleteTenant {
+        tenant_id: String,
+    },
+    /// Prints the key once; only its hash is kept.
+    CreateApiKey {
+        tenant_id: String,
+        #[arg(long, value_enum)]
+        role: Role,
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Epoch milliseconds; never when unset.
+        #[arg(long)]
+        expires_at_ms: Option<i64>,
+    },
+    RevokeApiKey {
+        tenant_id: String,
+        key_id: String,
+    },
+    ListApiKeys {
+        tenant_id: String,
+    },
     CreateTable {
         #[arg(long)]
         tenant: String,
@@ -130,8 +271,13 @@ fn tenant(id: &str) -> Option<pb::TenantContext> {
     })
 }
 
+/// Mutual TLS to the controllers, from `--tls-*`.
+static TLS: std::sync::OnceLock<Option<std::sync::Arc<cheaptable_net::InternalTls>>> =
+    std::sync::OnceLock::new();
+
 async fn channel(endpoint: &str) -> anyhow::Result<Channel> {
-    Channel::from_shared(endpoint.to_owned())?
+    let tls = TLS.get().and_then(Option::as_deref);
+    cheaptable_net::endpoint(endpoint, tls)?
         .connect()
         .await
         .with_context(|| format!("connecting to {endpoint}"))
@@ -175,6 +321,43 @@ fn status_err(s: tonic::Status) -> anyhow::Error {
     anyhow::anyhow!("{:?} {code}: {}", s.code(), s.message())
 }
 
+fn print_tenant(t: &pb::Tenant) {
+    let q = t.quotas.unwrap_or_default();
+    let lim = |name: &str, v: Option<u64>| v.map(|v| format!(" {name}={v}")).unwrap_or_default();
+    println!(
+        "{}  {:?}  {:?}  host={}{}{}{}{}{}{}{}{}",
+        t.tenant_id,
+        t.tier(),
+        t.status(),
+        if t.endpoint_host.is_empty() {
+            "-"
+        } else {
+            &t.endpoint_host
+        },
+        lim("max_tables", q.max_tables.map(u64::from)),
+        lim("max_shards", q.max_shards.map(u64::from)),
+        lim("max_wcu", q.max_wcu.map(u64::from)),
+        lim("max_rcu", q.max_rcu.map(u64::from)),
+        lim("max_bytes_per_sec", q.max_bytes_per_sec),
+        lim(
+            "max_concurrent_inflight",
+            q.max_concurrent_inflight.map(u64::from)
+        ),
+        lim("max_memtable_bytes", q.max_memtable_bytes),
+        t.jwt
+            .as_ref()
+            .map(|j| format!(" jwt_issuer={}", j.issuer))
+            .unwrap_or_default(),
+    );
+}
+
+fn tier_pb(t: Tier) -> pb::TenantTier {
+    match t {
+        Tier::Shared => pb::TenantTier::Shared,
+        Tier::Dedicated => pb::TenantTier::Dedicated,
+    }
+}
+
 fn print_table(t: &pb::TableMetadata) {
     println!(
         "{}/{}  id={}  {:?}  {:?}  shards={}  ttl={}s  prefix={}{}",
@@ -197,8 +380,133 @@ fn print_table(t: &pb::TableMetadata) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    TLS.set(cli.tls.load().context("internal TLS")?)
+        .expect("set once");
     let ep = cli.control.as_str();
     match cli.cmd {
+        Cmd::CreateTenant {
+            tenant_id,
+            tier,
+            quotas,
+            kms_key_arn,
+            jwt,
+        } => {
+            let req = pb::CreateTenantRequest {
+                tenant_id,
+                tier: tier_pb(tier) as i32,
+                quotas: Some(quotas.pb()),
+                kms_key_arn,
+                jwt: jwt.pb(),
+            };
+            let r = leader_call!(ep, TenantAdminClient, |c| c.create_tenant(req.clone()));
+            print_tenant(&r.map_err(status_err)?.into_inner());
+        }
+        Cmd::GetTenant { tenant_id } => {
+            let r = TenantAdminClient::new(channel(ep).await?)
+                .get_tenant(pb::GetTenantRequest { tenant_id })
+                .await
+                .map_err(status_err)?;
+            print_tenant(&r.into_inner());
+        }
+        Cmd::ListTenants => {
+            let mut c = TenantAdminClient::new(channel(ep).await?);
+            let mut cursor = String::new();
+            loop {
+                let r = c
+                    .list_tenants(pb::ListTenantsRequest { cursor, limit: 100 })
+                    .await
+                    .map_err(status_err)?
+                    .into_inner();
+                r.tenants.iter().for_each(print_tenant);
+                if r.next_cursor.is_empty() {
+                    break;
+                }
+                cursor = r.next_cursor;
+            }
+        }
+        Cmd::UpdateTenant {
+            tenant_id,
+            tier,
+            suspend,
+            resume,
+            quotas,
+            jwt,
+            clear_jwt,
+        } => {
+            let req = pb::UpdateTenantRequest {
+                tenant_id,
+                tier: tier.map(|t| tier_pb(t) as i32),
+                status: if suspend {
+                    Some(pb::TenantStatus::Suspended as i32)
+                } else if resume {
+                    Some(pb::TenantStatus::Active as i32)
+                } else {
+                    None
+                },
+                quotas: quotas.any().then(|| quotas.pb()),
+                kms_key_arn: None,
+                jwt: jwt.pb(),
+                clear_jwt,
+            };
+            let r = leader_call!(ep, TenantAdminClient, |c| c.update_tenant(req.clone()));
+            print_tenant(&r.map_err(status_err)?.into_inner());
+        }
+        Cmd::DeleteTenant { tenant_id } => {
+            let req = pb::DeleteTenantRequest { tenant_id };
+            leader_call!(ep, TenantAdminClient, |c| c.delete_tenant(req.clone()))
+                .map_err(status_err)?;
+            println!("deleted");
+        }
+        Cmd::CreateApiKey {
+            tenant_id,
+            role,
+            description,
+            expires_at_ms,
+        } => {
+            let req = pb::CreateApiKeyRequest {
+                tenant_id,
+                role: match role {
+                    Role::ReadOnly => pb::ApiKeyRole::ReadOnly,
+                    Role::ReadWrite => pb::ApiKeyRole::ReadWrite,
+                    Role::TenantAdmin => pb::ApiKeyRole::TenantAdmin,
+                } as i32,
+                description,
+                expires_at_ms: expires_at_ms.unwrap_or(0),
+            };
+            let r = leader_call!(ep, TenantAdminClient, |c| c.create_api_key(req.clone()))
+                .map_err(status_err)?
+                .into_inner();
+            let k = r.key.unwrap_or_default();
+            eprintln!(
+                "key {} ({:?}); shown once, send it as x-api-key:",
+                k.key_id,
+                k.role()
+            );
+            println!("{}", r.api_key);
+        }
+        Cmd::RevokeApiKey { tenant_id, key_id } => {
+            let req = pb::RevokeApiKeyRequest { tenant_id, key_id };
+            leader_call!(ep, TenantAdminClient, |c| c.revoke_api_key(req.clone()))
+                .map_err(status_err)?;
+            println!("revoked");
+        }
+        Cmd::ListApiKeys { tenant_id } => {
+            let r = TenantAdminClient::new(channel(ep).await?)
+                .list_api_keys(pb::ListApiKeysRequest { tenant_id })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            for k in r.keys {
+                println!(
+                    "{}  {:?}  created_at_ms={}  expires_at_ms={}  {}",
+                    k.key_id,
+                    k.role(),
+                    k.created_at_ms,
+                    k.expires_at_ms,
+                    k.description
+                );
+            }
+        }
         Cmd::CreateTable {
             tenant: t,
             table,

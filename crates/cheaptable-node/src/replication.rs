@@ -71,9 +71,26 @@ impl Default for ReplConfig {
 pub struct PeerDirectory {
     addrs: RwLock<HashMap<String, String>>,
     cut: AtomicBool,
+    tls: Option<Arc<cheaptable_net::InternalTls>>,
 }
 
 impl PeerDirectory {
+    /// Peers are reached over mutual TLS when `tls` is set.
+    pub fn new(tls: Option<Arc<cheaptable_net::InternalTls>>) -> Self {
+        Self {
+            tls,
+            ..Self::default()
+        }
+    }
+
+    /// A gRPC endpoint for a peer's address.
+    pub fn endpoint(
+        &self,
+        addr: &str,
+    ) -> std::result::Result<tonic::transport::Endpoint, tonic::transport::Error> {
+        cheaptable_net::endpoint(addr, self.tls.as_deref())
+    }
+
     /// Fault injection (tests, chaos): while cut, the node neither reaches its
     /// peers nor answers them, like a network partition between nodes.
     pub fn set_cut(&self, cut: bool) {

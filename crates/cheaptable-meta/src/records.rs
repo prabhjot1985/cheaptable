@@ -173,23 +173,121 @@ pub enum TenantTier {
     Dedicated,
 }
 
+/// Per-tenant limits (spec §8.3). Unset: no limit (or the controller's default
+/// for the table and shard counts).
+///
+/// The rate limits are enforced at the proxy (`valkv-apg` plugins in the
+/// tenant's workspace), split evenly across the proxy fleet; the memtable cap
+/// on each partition node.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Quotas {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tables: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_shards: Option<u32>,
+    /// Write requests per second (inserts, updates, merges, deletes, batches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_wcu: Option<u32>,
+    /// Read requests per second (gets, queries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rcu: Option<u32>,
+    /// Request and response bytes per second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes_per_sec: Option<u64>,
+    /// Requests in flight at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_inflight: Option<u32>,
+    /// Unflushed (MemTable) bytes the tenant may hold on one node; past it the
+    /// node flushes the tenant's largest shard to S3 early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memtable_bytes: Option<u64>,
 }
 
-/// `tenants/<tenant_id>`. M2 reads only the tier and table quotas; the tenant
-/// admin API, API keys and rate limits come in M4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TenantStatus {
+    #[default]
+    Active,
+    /// Every request through the proxy is refused (`403`); data is kept.
+    Suspended,
+}
+
+/// Bearer tokens from the tenant's identity provider (spec §8.1), verified at
+/// the proxy. The token's `role_claim` names its role: `readonly`, `readwrite`
+/// or `admin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JwtConfig {
+    pub issuer: String,
+    pub jwks_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audiences: Vec<String>,
+    #[serde(default = "default_role_claim")]
+    pub role_claim: String,
+}
+
+fn default_role_claim() -> String {
+    "ct_role".into()
+}
+
+/// `tenants/<tenant_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TenantRecord {
     pub tenant_id: String,
     #[serde(default)]
     pub tier: TenantTier,
     #[serde(default)]
+    pub status: TenantStatus,
+    #[serde(default)]
     pub quotas: Quotas,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kms_key_arn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jwt: Option<JwtConfig>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+}
+
+/// What a credential may do (spec §8.1 RBAC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ApiRole {
+    /// `GetEntity`, `Query`, `GetTable`, `ListTables`.
+    ReadOnly,
+    /// Read-only plus writes and batches.
+    ReadWrite,
+    /// Read-write plus table management.
+    TenantAdmin,
+}
+
+impl ApiRole {
+    /// The proxy-side group (and JWT role claim value) of the role.
+    pub fn group(self) -> &'static str {
+        match self {
+            ApiRole::ReadOnly => "readonly",
+            ApiRole::ReadWrite => "readwrite",
+            ApiRole::TenantAdmin => "admin",
+        }
+    }
+
+    pub const ALL: [ApiRole; 3] = [ApiRole::ReadOnly, ApiRole::ReadWrite, ApiRole::TenantAdmin];
+}
+
+/// `apikeys/<tenant_id>/<key_id>`: one API key, `ct_live_<key_id>_<secret>`.
+/// Only the SHA-256 of the whole key is stored; the key is shown once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiKeyRecord {
+    pub tenant_id: String,
+    pub key_id: String,
+    pub role: ApiRole,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Lower-case hex SHA-256 of the whole key.
+    pub key_sha256: String,
+    pub created_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<i64>,
 }
 
 /// `tables/<tenant_id>/<table_name>`: `TableMetadata`.
@@ -384,11 +482,14 @@ mod tests {
 
     #[test]
     fn unknown_fields_are_ignored() {
-        let t: TenantRecord =
-            serde_json::from_str(r#"{"tenant_id":"t","kms_key_arn":"x","quotas":{"max_wcu":5}}"#)
-                .unwrap();
+        let t: TenantRecord = serde_json::from_str(
+            r#"{"tenant_id":"t","future":1,"quotas":{"max_wcu":5,"max_iops":9}}"#,
+        )
+        .unwrap();
         assert_eq!(t.tier, TenantTier::Shared);
-        assert_eq!(t.quotas, Quotas::default());
+        assert_eq!(t.status, TenantStatus::Active);
+        assert_eq!(t.quotas.max_wcu, Some(5));
+        assert_eq!(t.quotas.max_tables, None);
     }
 
     #[test]

@@ -19,6 +19,8 @@ use slatedb::object_store::local::LocalFileSystem;
 struct Args {
     #[arg(long, env = "CT_NODE_ID")]
     node_id: String,
+    #[command(flatten)]
+    tls: cheaptable_net::TlsArgs,
     #[arg(long, env = "CT_AZ")]
     az: String,
     /// gRPC DataPlane + `/healthz` listener. Port 0 picks a free port.
@@ -86,6 +88,14 @@ struct Args {
     memtable_flush_mb: usize,
     #[arg(long, env = "CT_IDLE_PARK_AFTER_SEC", default_value_t = 300)]
     idle_park_after_sec: u64,
+    /// Data-plane requests running at once; more queue per tenant and are
+    /// let in fairly (weighted fair queueing).
+    #[arg(long, env = "CT_MAX_INFLIGHT", default_value_t = 512)]
+    max_inflight: usize,
+    /// How long a request routed at a shard epoch this node has not opened
+    /// yet waits for it.
+    #[arg(long, env = "CT_ROUTE_WAIT_MS", default_value_t = 1000)]
+    route_wait_ms: u64,
 }
 
 fn object_store(args: &Args) -> anyhow::Result<Arc<dyn ObjectStore>> {
@@ -165,6 +175,9 @@ async fn main() -> anyhow::Result<()> {
     opts.store_config.memtable_flush_age = Duration::from_millis(args.memtable_flush_age_ms);
     opts.store_config.memtable_flush_bytes = args.memtable_flush_mb * 1024 * 1024;
     opts.store_config.idle_park_after = Duration::from_secs(args.idle_park_after_sec);
+    opts.max_inflight = args.max_inflight;
+    opts.tls = args.tls.load().context("internal TLS")?;
+    opts.route_wait = Duration::from_millis(args.route_wait_ms);
 
     let cache = build_db_cache(&CacheConfig {
         memory_bytes: args.cache_memory_mb * 1024 * 1024,

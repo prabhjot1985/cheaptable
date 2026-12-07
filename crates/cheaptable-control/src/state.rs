@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use cheaptable_meta::{
-    DrainRecord, KeyKind, MetaStore, NodeRecord, NodeState, RawKv, ReportState, RoutingEntry,
-    ShardRecord, ShardReport, Snapshot, TableRecord, TenantRecord, Versioned,
+    ApiKeyRecord, DrainRecord, KeyKind, MetaStore, NodeRecord, NodeState, RawKv, ReportState,
+    RoutingEntry, ShardRecord, ShardReport, Snapshot, TableRecord, TenantRecord, Versioned,
 };
 
 use crate::placement::{NodeLoad, TableShare};
@@ -16,6 +16,7 @@ pub struct ClusterState {
     pub nodes: BTreeMap<String, Versioned<NodeRecord>>,
     pub drains: BTreeMap<String, Versioned<DrainRecord>>,
     pub tenants: HashMap<String, TenantRecord>,
+    pub api_keys: Vec<ApiKeyRecord>,
     pub tables: Vec<Versioned<TableRecord>>,
     /// `table_id -> shard_id -> record`.
     pub shards: BTreeMap<String, BTreeMap<u32, Versioned<ShardRecord>>>,
@@ -62,6 +63,11 @@ impl ClusterState {
                 Some(KeyKind::Tenant) => {
                     if let Some(t) = decode_into::<TenantRecord>(kv) {
                         st.tenants.insert(t.value.tenant_id.clone(), t.value);
+                    }
+                }
+                Some(KeyKind::ApiKey) => {
+                    if let Some(k) = decode_into::<ApiKeyRecord>(kv) {
+                        st.api_keys.push(k.value);
                     }
                 }
                 Some(KeyKind::Table) => {

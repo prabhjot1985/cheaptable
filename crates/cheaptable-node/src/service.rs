@@ -26,71 +26,129 @@ use cheaptable_proto::v1::{
     UpsertMode, WriteEntityRequest, WriteEntityResponse, data_plane_server::DataPlane,
     property_value::Value as PV,
 };
-use tonic::metadata::MetadataValue;
+use tonic::metadata::{MetadataMap, MetadataValue};
 use tonic::{Code, Request, Response, Status};
 
 use crate::error::NodeError;
 use crate::node::Node;
 use crate::ops::{OpError, WriteKind, WriteOp, format_etag, parse_if_match};
+use crate::routing::{CURRENT_EPOCH_HEADER, ProxyHeaders, STALE_HEADER, Target, stale_hint};
 use crate::shard::Shard;
 
 pub struct DataPlaneService {
-    node: Arc<Node>,
+    core: Core,
 }
 
 impl DataPlaneService {
     pub fn new(node: Arc<Node>) -> Self {
+        Self {
+            core: Core::new(node),
+        }
+    }
+}
+
+/// What the gRPC and REST front ends share: finding the shard and running a
+/// write on it.
+#[derive(Clone)]
+pub(crate) struct Core {
+    pub node: Arc<Node>,
+}
+
+/// A failed request, with the epoch the caller routed by (for the stale hint).
+pub(crate) struct Failed {
+    pub error: NodeError,
+    pub expected: u64,
+}
+
+impl From<NodeError> for Failed {
+    fn from(error: NodeError) -> Self {
+        Failed { error, expected: 0 }
+    }
+}
+
+impl Core {
+    pub fn new(node: Arc<Node>) -> Self {
         Self { node }
     }
 
-    fn route(
+    /// The shard a request is for: the proxy's headers, else the body's route.
+    pub async fn resolve(
         &self,
-        tenant: Option<&TenantContext>,
-        route: Option<&ShardRoute>,
-    ) -> Result<Arc<Shard>, Status> {
-        let route = route.ok_or_else(|| invalid("route is required"))?;
-        if self.node.is_killed() {
-            return Err(Status::unavailable("node is down"));
-        }
-        let Some(shard) = self.node.shard(&route.table_id, route.shard_id) else {
-            return Err(to_status(NodeError::StaleEpoch { current: 0 }));
+        hdr: &ProxyHeaders,
+        body_route: Option<&ShardRoute>,
+        body_tenant: Option<&TenantContext>,
+    ) -> Result<(Arc<Shard>, u64), Failed> {
+        let target = match (&hdr.target, body_route) {
+            (Some(t), _) => t.clone(),
+            (None, Some(r)) => Target {
+                table_id: r.table_id.clone(),
+                shard_id: r.shard_id,
+                expected_epoch: r.expected_epoch,
+            },
+            (None, None) => {
+                return Err(NodeError::Op(OpError::Invalid("route is required".into())).into());
+            }
         };
-        if route.expected_epoch != 0 && route.expected_epoch != shard.epoch {
-            return Err(to_status(NodeError::StaleEpoch {
-                current: shard.epoch,
-            }));
-        }
-        // TODO(M4): authenticate TenantContext (injected by valkv-apg) and RBAC.
-        if !shard.tenant_id.is_empty()
-            && let Some(t) = tenant
-            && !t.tenant_id.is_empty()
-            && t.tenant_id != shard.tenant_id
-        {
-            return Err(to_status(NodeError::PermissionDenied));
-        }
-        Ok(shard)
+        let tenant = hdr.tenant.as_deref().or_else(|| {
+            body_tenant
+                .map(|t| t.tenant_id.as_str())
+                .filter(|t| !t.is_empty())
+        });
+        let expected = target.expected_epoch;
+        let shard = self
+            .node
+            .route(&target, tenant)
+            .await
+            .map_err(|error| Failed { error, expected })?;
+        Ok((shard, expected))
     }
 
+    /// Runs `ops` on `shard` (one EGT when `egt`); the ETag of each.
+    pub async fn write(
+        &self,
+        shard: Arc<Shard>,
+        ops: Vec<WriteOp>,
+        egt: bool,
+    ) -> Result<Vec<Option<u64>>, NodeError> {
+        // Run in its own task: once a frame is queued it must be applied even if the
+        // client goes away, or later writes would wait on the LSN forever.
+        let task = tokio::spawn(async move { shard.write(ops, egt).await });
+        match tokio::time::timeout(self.node.options().write_timeout, task).await {
+            Ok(r) => r.map_err(|e| NodeError::Unavailable(format!("write task failed: {e}")))?,
+            // An HA write waiting for a backup: it may still be applied.
+            Err(_) => Err(NodeError::Unavailable(
+                "write not acknowledged in time; its outcome is unknown".into(),
+            )),
+        }
+    }
+}
+
+fn proxy_headers(md: &MetadataMap) -> Result<ProxyHeaders, Status> {
+    ProxyHeaders::parse(|name| md.get(name).and_then(|v| v.to_str().ok())).map_err(to_status)
+}
+
+fn failed(f: Failed) -> Status {
+    to_status_at(f.error, f.expected)
+}
+
+impl DataPlaneService {
     async fn write(
         &self,
+        hdr: &ProxyHeaders,
         tenant: Option<&TenantContext>,
         route: Option<&ShardRoute>,
         ops: Vec<WriteOp>,
         egt: bool,
     ) -> Result<Vec<Option<u64>>, Status> {
-        let shard = self.route(tenant, route)?;
-        // Run in its own task: once a frame is queued it must be applied even if the
-        // client goes away, or later writes would wait on the LSN forever.
-        let task = tokio::spawn(async move { shard.write(ops, egt).await });
-        match tokio::time::timeout(self.node.options().write_timeout, task).await {
-            Ok(r) => r
-                .map_err(|e| Status::internal(format!("write task failed: {e}")))?
-                .map_err(to_status),
-            // An HA write waiting for a backup: it may still be applied.
-            Err(_) => Err(to_status(NodeError::Unavailable(
-                "write not acknowledged in time; its outcome is unknown".into(),
-            ))),
-        }
+        let (shard, expected) = self
+            .core
+            .resolve(hdr, route, tenant)
+            .await
+            .map_err(failed)?;
+        self.core
+            .write(shard, ops, egt)
+            .await
+            .map_err(|e| to_status_at(e, expected))
     }
 
     async fn write_one(
@@ -98,12 +156,13 @@ impl DataPlaneService {
         req: Request<WriteEntityRequest>,
         kind: impl FnOnce(UpsertMode) -> Result<WriteKind, Status>,
     ) -> Result<Response<WriteEntityResponse>, Status> {
+        let hdr = proxy_headers(req.metadata())?;
         let r = req.into_inner();
         let mode = r.upsert_mode();
         let entity = r.entity.ok_or_else(|| invalid("entity is required"))?;
         let op = write_op(kind(mode)?, entity, r.if_match.as_deref())?;
         let etags = self
-            .write(r.tenant.as_ref(), r.route.as_ref(), vec![op], false)
+            .write(&hdr, r.tenant.as_ref(), r.route.as_ref(), vec![op], false)
             .await?;
         Ok(Response::new(WriteEntityResponse {
             etag: etags[0].map(format_etag).unwrap_or_default(),
@@ -149,6 +208,7 @@ impl DataPlane for DataPlaneService {
         &self,
         req: Request<DeleteEntityRequest>,
     ) -> Result<Response<DeleteEntityResponse>, Status> {
+        let hdr = proxy_headers(req.metadata())?;
         let r = req.into_inner();
         let op = WriteOp {
             kind: WriteKind::Delete,
@@ -158,7 +218,7 @@ impl DataPlane for DataPlaneService {
             expires_at_ms: None,
             if_match: if_match(r.if_match.as_deref())?,
         };
-        self.write(r.tenant.as_ref(), r.route.as_ref(), vec![op], false)
+        self.write(&hdr, r.tenant.as_ref(), r.route.as_ref(), vec![op], false)
             .await?;
         Ok(Response::new(DeleteEntityResponse {}))
     }
@@ -167,13 +227,18 @@ impl DataPlane for DataPlaneService {
         &self,
         req: Request<GetEntityRequest>,
     ) -> Result<Response<GetEntityResponse>, Status> {
+        let hdr = proxy_headers(req.metadata())?;
         let r = req.into_inner();
-        let shard = self.route(r.tenant.as_ref(), r.route.as_ref())?;
+        let (shard, expected) = self
+            .core
+            .resolve(&hdr, r.route.as_ref(), r.tenant.as_ref())
+            .await
+            .map_err(failed)?;
         check_pk(&shard, &r.partition_key)?;
         let v = shard
             .get(&r.partition_key, &r.row_key)
             .await
-            .map_err(to_status)?
+            .map_err(|e| to_status_at(e, expected))?
             .ok_or_else(|| to_status(OpError::NotFound.into()))?;
         let select: Option<BTreeSet<&str>> =
             (!r.select.is_empty()).then(|| r.select.iter().map(String::as_str).collect());
@@ -188,8 +253,8 @@ impl DataPlane for DataPlaneService {
     }
 
     async fn query(&self, req: Request<QueryRequest>) -> Result<Response<QueryResponse>, Status> {
+        let hdr = proxy_headers(req.metadata())?;
         let r = req.into_inner();
-        let shard = self.route(r.tenant.as_ref(), r.route.as_ref())?;
         if r.partition_key.is_empty() {
             return Err(status(
                 Code::InvalidArgument,
@@ -197,29 +262,25 @@ impl DataPlane for DataPlaneService {
                 "cross-partition scans are not supported",
             ));
         }
+        let (shard, expected) = self
+            .core
+            .resolve(&hdr, r.route.as_ref(), r.tenant.as_ref())
+            .await
+            .map_err(failed)?;
         check_pk(&shard, &r.partition_key)?;
         let resume = match &r.cursor {
             Some(c) => Some(decode_cursor(&r.partition_key, c)?),
             None => None,
         };
-        let start = match (&resume, &r.rk_start) {
-            (Some(rk), _) => Bound::Included(rk.as_str()),
-            (None, Some(rk)) => Bound::Included(rk.as_str()),
-            (None, None) => Bound::Unbounded,
-        };
-        let end = r
-            .rk_end
-            .as_deref()
-            .map_or(Bound::Unbounded, Bound::Excluded);
-        let limit = if r.limit == 0 {
-            cheaptable_storage::store::MAX_PAGE_ENTITIES
-        } else {
-            r.limit as usize
-        };
-        let page = shard
-            .query(&r.partition_key, start, end, limit)
-            .await
-            .map_err(to_status)?;
+        let page = run_query(
+            &shard,
+            &r.partition_key,
+            resume.as_deref().or(r.rk_start.as_deref()),
+            r.rk_end.as_deref(),
+            r.limit,
+        )
+        .await
+        .map_err(|e| to_status_at(e, expected))?;
         Ok(Response::new(QueryResponse {
             entities: page
                 .entities
@@ -231,23 +292,16 @@ impl DataPlane for DataPlaneService {
     }
 
     async fn batch(&self, req: Request<BatchRequest>) -> Result<Response<BatchResponse>, Status> {
+        let hdr = proxy_headers(req.metadata())?;
         let r = req.into_inner();
         let mut ops = Vec::with_capacity(r.operations.len());
         for (i, o) in r.operations.into_iter().enumerate() {
             let op = batch_op(o).map_err(|s| with_index(s, i))?;
             ops.push(op);
         }
-        if let Some(first) = ops.first()
-            && ops.iter().any(|o| o.pk != first.pk)
-        {
-            return Err(status(
-                Code::InvalidArgument,
-                "CrossPartitionBatchNotSupported",
-                "all operations must share one PartitionKey",
-            ));
-        }
+        check_one_partition(&ops)?;
         let etags = self
-            .write(r.tenant.as_ref(), r.route.as_ref(), ops, true)
+            .write(&hdr, r.tenant.as_ref(), r.route.as_ref(), ops, true)
             .await?;
         Ok(Response::new(BatchResponse {
             etags: etags
@@ -256,6 +310,38 @@ impl DataPlane for DataPlaneService {
                 .collect(),
         }))
     }
+}
+
+/// An EGT's operations must share one PartitionKey.
+pub(crate) fn check_one_partition(ops: &[WriteOp]) -> Result<(), Status> {
+    if let Some(first) = ops.first()
+        && ops.iter().any(|o| o.pk != first.pk)
+    {
+        return Err(status(
+            Code::InvalidArgument,
+            "CrossPartitionBatchNotSupported",
+            "all operations must share one PartitionKey",
+        ));
+    }
+    Ok(())
+}
+
+/// One page of `pk`'s rows from `start` (inclusive) to `end` (exclusive).
+pub(crate) async fn run_query(
+    shard: &Shard,
+    pk: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+    limit: u32,
+) -> crate::Result<cheaptable_storage::store::Page> {
+    let start = start.map_or(Bound::Unbounded, Bound::Included);
+    let end = end.map_or(Bound::Unbounded, Bound::Excluded);
+    let limit = if limit == 0 {
+        cheaptable_storage::store::MAX_PAGE_ENTITIES
+    } else {
+        limit as usize
+    };
+    shard.query(pk, start, end, limit).await
 }
 
 fn batch_op(o: v1::BatchOperation) -> Result<WriteOp, Status> {
@@ -366,7 +452,7 @@ const CURSOR_VERSION: u8 = 1;
 
 /// Opaque continuation token: `[1][pk_len: u16 LE][pk][next_rk]`. Bound to its
 /// PartitionKey so it cannot be replayed against another partition.
-fn encode_cursor(pk: &str, next_rk: &str) -> Vec<u8> {
+pub(crate) fn encode_cursor(pk: &str, next_rk: &str) -> Vec<u8> {
     let mut c = Vec::with_capacity(3 + pk.len() + next_rk.len());
     c.push(CURSOR_VERSION);
     c.extend_from_slice(&(pk.len() as u16).to_le_bytes());
@@ -375,7 +461,7 @@ fn encode_cursor(pk: &str, next_rk: &str) -> Vec<u8> {
     c
 }
 
-fn decode_cursor(pk: &str, c: &[u8]) -> Result<String, Status> {
+pub(crate) fn decode_cursor(pk: &str, c: &[u8]) -> Result<String, Status> {
     let bad = || invalid("malformed continuation token");
     let (&[CURSOR_VERSION, a, b], rest) = c.split_at_checked(3).ok_or_else(bad)? else {
         return Err(bad());
@@ -417,6 +503,18 @@ fn op_status(e: OpError) -> Status {
     }
 }
 
+/// [`to_status`], plus `x-ct-stale-epoch` on a refusal a newer shard map
+/// fixes, for a request routed at epoch `expected`.
+pub fn to_status_at(e: NodeError, expected: u64) -> Status {
+    let hint = stale_hint(&e, expected);
+    let mut s = to_status(e);
+    if let Some(h) = hint {
+        s.metadata_mut()
+            .insert(STALE_HEADER, MetadataValue::from(h));
+    }
+    s
+}
+
 pub fn to_status(e: NodeError) -> Status {
     let msg = e.to_string();
     match e {
@@ -433,13 +531,13 @@ pub fn to_status(e: NodeError) -> Status {
         NodeError::StaleEpoch { current } => {
             let mut s = status(Code::FailedPrecondition, "STALE_EPOCH", msg);
             s.metadata_mut()
-                .insert("x-ct-current-epoch", MetadataValue::from(current));
+                .insert(CURRENT_EPOCH_HEADER, MetadataValue::from(current));
             s
         }
         NodeError::ShardClosed { current } => {
             let mut s = status(Code::FailedPrecondition, "STALE_EPOCH", msg);
             s.metadata_mut()
-                .insert("x-ct-current-epoch", MetadataValue::from(current));
+                .insert(CURRENT_EPOCH_HEADER, MetadataValue::from(current));
             s
         }
         NodeError::WrongShard { .. } => status(Code::FailedPrecondition, "WRONG_SHARD", msg),
