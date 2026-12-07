@@ -17,6 +17,16 @@
 //!   gone; shard settings follow the table (`UpdateTable`); routing entries are
 //!   repaired (e.g. a restarted node's new address; a primary whose lease
 //!   lapsed keeps its last address, as it may still be serving).
+//! * **HA failover** (spec §6.3): an `ACTIVE` HA shard whose primary's node is
+//!   down (lease expired), whose primary reopened and reports `NEEDS_EPOCH`, or
+//!   whose primary is force-drained goes `FENCING` at epoch + 1. Every member
+//!   then serves as a backup at that epoch, and the controller fences each one
+//!   (`Replication.FenceAndQueryTail`, over its `wal_addr`). Once a majority
+//!   answered and `failover_lease_wait` (> the nodes' read lease) passed since
+//!   the last answer, the live member with the longest log of some majority
+//!   (by (last epoch, last lsn)) becomes primary, the others backups, `ACTIVE`.
+//! * **Healing**: a backup whose node has been down for `heal_grace` is
+//!   replaced; the new backup copies the log from the primary.
 //! * **Drains** (graceful): for a primary shard on a draining node nothing is
 //!   written until the node confirmed over its API port that it stopped serving
 //!   the shard and flushed it to S3 (`NodeControl.ReleaseShards`, one step on
@@ -24,10 +34,11 @@
 //!   A node that cannot confirm (unreachable, flush failing) keeps the shard,
 //!   and `DrainNode` reports why. An HA primary hands over to a backup and a new
 //!   backup joins in the drained node's AZ; a Non-HA owner hands over to another
-//!   node (preferably in the same AZ); a backup, holding no data before M3, is
-//!   swapped directly.
-//! * **Forced drains** move without the confirmation (`MOVING` until the old
-//!   primary withdrew its report or is gone): what it had not flushed is lost.
+//!   node (preferably in the same AZ); a backup is swapped directly (the new
+//!   one copies the log from the primary).
+//! * **Forced drains** of an HA primary fail over (above). A Non-HA owner moves
+//!   without the confirmation (`MOVING` until the old primary withdrew its
+//!   report or is gone): what it had not flushed is lost.
 //!   TODO(valkvork): stop the old node's instance first.
 //!
 //! Every write is a fenced etcd txn (see [`Fence`]) guarded by the `ModRevision`
@@ -73,6 +84,15 @@ pub struct ControllerConfig {
     pub release_hold: Duration,
     /// Wait this long before asking a node that failed to release again.
     pub release_retry: Duration,
+    /// Deadline of one `Replication.FenceAndQueryTail` call (connect + fence).
+    pub fence_timeout: Duration,
+    /// Wait this long before fencing a member that did not answer again.
+    pub fence_retry: Duration,
+    /// After the last fence answer, wait this long before promoting: longer
+    /// than the nodes' read lease, so the old primary stopped serving reads.
+    pub failover_lease_wait: Duration,
+    /// Replace a backup whose node has been down this long.
+    pub heal_grace: Duration,
 }
 
 impl ControllerConfig {
@@ -88,6 +108,10 @@ impl ControllerConfig {
             release_timeout: Duration::from_secs(10),
             release_hold: Duration::from_secs(30),
             release_retry: Duration::from_secs(2),
+            fence_timeout: Duration::from_secs(2),
+            fence_retry: Duration::from_millis(200),
+            failover_lease_wait: Duration::from_millis(600),
+            heal_grace: Duration::from_secs(30),
         }
     }
 }
@@ -146,6 +170,29 @@ struct Plan {
     releases: HashMap<(String, String), Vec<pb::ShardRelease>>,
     /// Releases this pass still cares about.
     awaiting: HashSet<ReleaseKey>,
+    /// `Replication.FenceAndQueryTail` calls to start: (failover, node, address).
+    fence_calls: Vec<(FenceKey, String, String)>,
+    /// Failovers this pass still cares about.
+    fencing: HashSet<FenceKey>,
+    /// Backups seen down this pass: (table_id, shard_id, node).
+    down: HashSet<(String, u32, String)>,
+}
+
+/// A failover: (table_id, shard_id, the new epoch being fenced).
+type FenceKey = (String, u32, u64);
+
+/// One member's answer to a failover's fence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FenceCall {
+    InFlight,
+    /// Fenced at the new epoch; its log ends at `tail` = (last epoch, last lsn).
+    Fenced {
+        at: Instant,
+        tail: (u64, u64),
+    },
+    Failed {
+        at: Instant,
+    },
 }
 
 /// A primary being drained: (node, table_id, shard_id, current epoch).
@@ -188,6 +235,11 @@ pub struct Controller {
     /// `NodeControl.ReleaseShards` calls of graceful drains. In memory: a new
     /// leader asks again (the call is idempotent).
     releases: Mutex<HashMap<ReleaseKey, Release>>,
+    /// Fence calls of `FENCING` shards, by failover then node. In memory: a
+    /// new leader fences again (the call is idempotent).
+    fences: Mutex<HashMap<FenceKey, HashMap<String, FenceCall>>>,
+    /// Since when each backup's node has been seen down.
+    down_since: Mutex<HashMap<(String, u32, String), Instant>>,
 }
 
 impl Controller {
@@ -200,6 +252,8 @@ impl Controller {
             kick: Notify::new(),
             drain_errors: Mutex::new(HashMap::new()),
             releases: Mutex::new(HashMap::new()),
+            fences: Mutex::new(HashMap::new()),
+            down_since: Mutex::new(HashMap::new()),
         })
     }
 
@@ -826,6 +880,11 @@ impl Controller {
         let errors = self.plan_drains(&st, &mut plan);
         *self.drain_errors.lock().unwrap() = errors;
         self.start_releases(&plan);
+        self.start_fences(&mut plan);
+        self.down_since
+            .lock()
+            .unwrap()
+            .retain(|k, _| plan.down.contains(k));
         if !plan.units.is_empty() {
             self.commit(&fence, plan.units).await?;
         }
@@ -1028,7 +1087,28 @@ impl Controller {
     fn plan_active(&self, st: &ClusterState, t: &Versioned<TableRecord>, plan: &mut Plan) {
         let tr = &t.value;
         let keys = self.meta.keys();
+        let mut placer = None;
         for v in st.table_shards(&tr.table_id) {
+            let route_key = keys.route(&tr.tenant_id, &tr.table_name, v.value.shard_id);
+            if v.value.ha_mode.is_ha() {
+                match v.value.state {
+                    ShardState::Fencing => {
+                        if self.plan_fencing(st, v, &route_key, plan) {
+                            continue;
+                        }
+                    }
+                    ShardState::Active => {
+                        if let Some(why) = failover_reason(st, &v.value) {
+                            self.start_failover(st, v, &why, &route_key, plan);
+                            continue;
+                        }
+                        if self.plan_heal(st, v, &mut placer, plan) {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let mut s = v.value.clone();
             s.default_ttl_sec = tr.default_ttl_sec;
             s.idle_park_after_seconds = tr.idle_park_after_seconds;
@@ -1045,7 +1125,6 @@ impl Controller {
                 s.state = ShardState::Active;
                 s.handoff_from = None;
             }
-            let route_key = keys.route(&tr.tenant_id, &tr.table_name, s.shard_id);
             // A primary whose lease lapsed may only be cut off from etcd and
             // still serving: keep routing to its last known address.
             let want = route_for(&s, last_addr(st, &route_key, &s.primary_node_id));
@@ -1128,6 +1207,281 @@ impl Controller {
         }
     }
 
+    // ---- HA failover (spec §6.3) ----
+
+    /// Starts a failover of HA shard `v`: epoch + 1, `FENCING`. Each member
+    /// then serves as a backup at the new epoch, so the old primary stops
+    /// writing even if its node is fine; the route keeps the last address.
+    fn start_failover(
+        &self,
+        st: &ClusterState,
+        v: &Versioned<ShardRecord>,
+        why: &str,
+        route_key: &str,
+        plan: &mut Plan,
+    ) {
+        if plan.touched.contains(&v.key) {
+            return;
+        }
+        let mut s = v.value.clone();
+        s.epoch += 1;
+        s.state = ShardState::Fencing;
+        s.handoff_from = None;
+        tracing::warn!(table = %s.table_name, shard = s.shard_id, primary = %s.primary_node_id,
+            epoch = s.epoch, %why, "failover: fencing the shard's log");
+        let route = route_for(&s, last_addr(st, route_key, &s.primary_node_id));
+        plan.push(
+            Unit::default()
+                .unchanged(v)
+                .put(&v.key, &s)
+                .put(route_key, &route),
+        );
+    }
+
+    /// Drives a `FENCING` shard: fences its members at the new epoch
+    /// (`Replication.FenceAndQueryTail`) and, once a majority answered and the
+    /// old primary's read lease ran out, promotes the member with the longest
+    /// log. Returns whether it planned the promotion.
+    ///
+    /// Why this loses no acknowledged write: a write is acked once it is on the
+    /// primary and one backup, i.e. on a majority of the three members. Any
+    /// majority of fenced members therefore holds every acked write in its
+    /// longest log (compared by (last epoch, last lsn), as in Raft), and once
+    /// fenced, no majority is left to ack writes at the old epoch.
+    fn plan_fencing(
+        &self,
+        st: &ClusterState,
+        v: &Versioned<ShardRecord>,
+        route_key: &str,
+        plan: &mut Plan,
+    ) -> bool {
+        let s = &v.value;
+        let key: FenceKey = (s.table_id.clone(), s.shard_id, s.epoch);
+        plan.fencing.insert(key.clone());
+        let members = s.log_members();
+        let calls = self
+            .fences
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let mut answers: Vec<(&str, (u64, u64), Instant)> = vec![];
+        for &m in &members {
+            match calls.get(m) {
+                Some(FenceCall::Fenced { at, tail }) => answers.push((m, *tail, *at)),
+                Some(FenceCall::InFlight) => {}
+                Some(FenceCall::Failed { at }) if at.elapsed() < self.cfg.fence_retry => {}
+                _ => {
+                    let addr = fence_addr(st, route_key, m);
+                    if !addr.is_empty() {
+                        plan.fence_calls
+                            .push((key.clone(), m.to_owned(), addr.to_owned()));
+                    }
+                }
+            }
+        }
+        let majority = members.len() / 2 + 1;
+        if answers.len() < majority || plan.touched.contains(&v.key) {
+            return false;
+        }
+        // The old primary serves reads while a backup confirmed it within its
+        // read lease; fenced backups confirm no more.
+        let last = answers
+            .iter()
+            .map(|a| a.2)
+            .max()
+            .expect("a majority answered");
+        if last.elapsed() < self.cfg.failover_lease_wait {
+            return false;
+        }
+        let forced = |n: &str| st.drains.get(n).is_some_and(|d| d.value.force);
+        let rank = |n: &str, tail: (u64, u64)| (tail, n == s.primary_node_id, !st.is_draining(n));
+        let winner = answers
+            .iter()
+            // Promotable only if its log is the longest of some majority.
+            .filter(|(n, tail, _)| {
+                st.is_alive(n)
+                    && !forced(n)
+                    && answers.iter().filter(|a| a.1 <= *tail).count() >= majority
+            })
+            .max_by_key(|(n, tail, _)| rank(n, *tail));
+        let Some(&(winner, tail, _)) = winner else {
+            tracing::debug!(table = %s.table_name, shard = s.shard_id, answers = ?answers,
+                "failover: no member can be promoted yet");
+            return false;
+        };
+        let mut n = s.clone();
+        n.primary_node_id = winner.to_owned();
+        n.replicas = members
+            .iter()
+            .filter(|m| **m != winner)
+            .map(|m| (*m).to_owned())
+            .collect();
+        n.state = ShardState::Active;
+        n.handoff_from = None;
+        tracing::info!(table = %s.table_name, shard = s.shard_id, epoch = s.epoch,
+            primary = %winner, last_epoch = tail.0, last_lsn = tail.1,
+            replicas = ?n.replicas, "failover: promoting");
+        let route = route_for(&n, st.grpc_addr(winner));
+        plan.push(
+            Unit::default()
+                .unchanged(v)
+                .put(&v.key, &n)
+                .put(route_key, &route),
+        );
+        true
+    }
+
+    /// Starts the pass's fence calls; forgets failovers no shard is in.
+    fn start_fences(self: &Arc<Self>, plan: &mut Plan) {
+        let mut fences = self.fences.lock().unwrap();
+        fences.retain(|k, _| plan.fencing.contains(k));
+        for (key, node, addr) in std::mem::take(&mut plan.fence_calls) {
+            fences
+                .entry(key.clone())
+                .or_default()
+                .insert(node.clone(), FenceCall::InFlight);
+            let c = Arc::clone(self);
+            tokio::spawn(async move {
+                let res = c.fence_on(&key, &node, &addr).await;
+                let wait = match res {
+                    Ok(_) => c.cfg.failover_lease_wait,
+                    Err(_) => c.cfg.fence_retry,
+                };
+                if let Some(slot) = c
+                    .fences
+                    .lock()
+                    .unwrap()
+                    .get_mut(&key)
+                    .and_then(|m| m.get_mut(&node))
+                {
+                    let at = Instant::now();
+                    *slot = match res {
+                        Ok(tail) => FenceCall::Fenced { at, tail },
+                        Err(_) => FenceCall::Failed { at },
+                    };
+                }
+                c.kick();
+                // Look again once the lease wait (or the retry delay) is over.
+                tokio::time::sleep(wait).await;
+                c.kick();
+            });
+        }
+    }
+
+    /// Fences `node`'s copy of the shard at the failover's epoch; returns
+    /// where its log ends.
+    async fn fence_on(
+        &self,
+        key: &FenceKey,
+        node: &str,
+        addr: &str,
+    ) -> std::result::Result<(u64, u64), String> {
+        let (table_id, shard_id, epoch) = key;
+        let call = async {
+            let ch = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))
+                .map_err(|e| e.to_string())?
+                .connect_timeout(self.cfg.fence_timeout)
+                .timeout(self.cfg.fence_timeout)
+                .connect()
+                .await
+                .map_err(|e| format!("unreachable: {e}"))?;
+            pb::replication_client::ReplicationClient::new(ch)
+                .fence_and_query_tail(pb::FenceRequest {
+                    table_id: table_id.clone(),
+                    shard_id: *shard_id,
+                    new_epoch: *epoch,
+                    node_id: node.to_owned(),
+                })
+                .await
+                .map(tonic::Response::into_inner)
+                .map_err(|s| s.message().to_owned())
+        };
+        let res = match tokio::time::timeout(self.cfg.fence_timeout, call).await {
+            Ok(r) => r,
+            Err(_) => Err("did not answer in time".to_owned()),
+        };
+        match res {
+            Ok(r) => {
+                tracing::info!(%node, table = %table_id, shard = shard_id, epoch,
+                    last_epoch = r.last_epoch, last_lsn = r.last_fsynced_lsn, "fenced");
+                Ok((r.last_epoch, r.last_fsynced_lsn))
+            }
+            Err(e) => {
+                tracing::debug!(%node, %addr, table = %table_id, shard = shard_id, epoch,
+                    error = %e, "fence failed");
+                Err(e)
+            }
+        }
+    }
+
+    /// Replaces a backup whose node has been down for `heal_grace`. Returns
+    /// whether it planned the swap.
+    ///
+    /// TODO(valkvork): the new backup copies the log from the primary while the
+    /// shard has one live backup fewer; add it first, then drop the dead one.
+    fn plan_heal<'a>(
+        &'a self,
+        st: &ClusterState,
+        v: &Versioned<ShardRecord>,
+        placer: &mut Option<Placer<'a>>,
+        plan: &mut Plan,
+    ) -> bool {
+        let s = &v.value;
+        let mut dead = None;
+        for r in &s.replicas {
+            if st.is_alive(r) {
+                continue;
+            }
+            let k = (s.table_id.clone(), s.shard_id, r.clone());
+            plan.down.insert(k.clone());
+            let since = *self
+                .down_since
+                .lock()
+                .unwrap()
+                .entry(k)
+                .or_insert_with(Instant::now);
+            if dead.is_none() && since.elapsed() >= self.cfg.heal_grace {
+                dead = Some(r.as_str());
+            }
+        }
+        let Some(dead) = dead else { return false };
+        if plan.touched.contains(&v.key) {
+            return false;
+        }
+        let placer = placer.get_or_insert_with(|| {
+            Placer::new(
+                st.node_loads(),
+                Isolation::Shared,
+                &self.cfg.policy,
+                HashMap::new(),
+            )
+        });
+        let tier = st
+            .tenants
+            .get(&s.tenant_id)
+            .map(|t| t.tier)
+            .unwrap_or_default();
+        placer.retarget(
+            Isolation::for_tenant(&s.tenant_id, tier),
+            st.table_shares(&s.table_id),
+        );
+        match move_off(st, placer, s, dead) {
+            Ok(n) => {
+                tracing::info!(table = %s.table_name, shard = s.shard_id, %dead,
+                    replicas = ?n.replicas, "healing: replacing a backup on a down node");
+                plan.push(Unit::default().unchanged(v).put(&v.key, &n));
+                true
+            }
+            Err(why) => {
+                tracing::debug!(table = %s.table_name, shard = s.shard_id, %dead, %why,
+                    "healing: no replacement for a backup on a down node");
+                false
+            }
+        }
+    }
+
     /// Moves shards off draining nodes. Returns, per node, why shards could not move.
     ///
     /// A graceful drain writes nothing about a primary shard until its node
@@ -1173,6 +1527,13 @@ impl Controller {
                     Isolation::for_tenant(&s.tenant_id, tier),
                     st.table_shares(&s.table_id),
                 );
+                let route_key = keys.route(&s.tenant_id, &s.table_name, s.shard_id);
+                if s.primary_node_id == *node && force && s.ha_mode.is_ha() {
+                    // A backup takes over through a failover, which fences
+                    // the old primary and loses no acknowledged write.
+                    self.start_failover(st, v, "forced drain", &route_key, plan);
+                    continue;
+                }
                 // Check there is somewhere to go before asking the node to stop.
                 let mut moved = match move_off(st, &mut placer, s, node) {
                     Ok(m) => m,
@@ -1184,7 +1545,6 @@ impl Controller {
                         continue;
                     }
                 };
-                let route_key = keys.route(&s.tenant_id, &s.table_name, s.shard_id);
                 if s.primary_node_id == *node && !force {
                     match self.drain_release(st, s, node, &route_key, plan) {
                         Ok(true) => {
@@ -1272,6 +1632,28 @@ fn last_addr<'a>(st: &'a ClusterState, route_key: &str, node: &'a str) -> &'a st
     }
 }
 
+/// Where to fence `node`: its replication address, else (lease lapsed) the
+/// API address the shard's route still names (it serves replication too).
+fn fence_addr<'a>(st: &'a ClusterState, route_key: &str, node: &'a str) -> &'a str {
+    match st.nodes.get(node) {
+        Some(n) if !n.value.wal_addr.is_empty() => &n.value.wal_addr,
+        _ => last_addr(st, route_key, node),
+    }
+}
+
+/// Why HA shard `s` (`ACTIVE`) needs a new primary, if it does.
+fn failover_reason(st: &ClusterState, s: &ShardRecord) -> Option<String> {
+    if !st.is_alive(&s.primary_node_id) {
+        return Some("the primary's node is down".into());
+    }
+    match st.report(&s.primary_node_id, &s.table_id, s.shard_id) {
+        Some(r) if r.epoch == s.epoch && r.state == ReportState::NeedsEpoch => {
+            Some("the primary reopened and needs a new epoch".into())
+        }
+        _ => None,
+    }
+}
+
 /// The shard's record after moving `node` out of it.
 fn move_off(
     st: &ClusterState,
@@ -1323,7 +1705,7 @@ fn move_off(
         out.state = ShardState::Moving;
         out.handoff_from = Some(node.to_owned());
     } else {
-        // A backup holds no data before M3 replication: swap it directly.
+        // Swap the backup directly; the new one copies the log from the primary.
         let exclude: HashSet<&str> = s.members().collect();
         let avoid: HashSet<String> = s
             .members()

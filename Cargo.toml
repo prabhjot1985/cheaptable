@@ -10,6 +10,7 @@ members = [
     "crates/cheaptable-control",
     "crates/cheaptable-compactor",
     "tests/integration",
+    "tests/chaos",
 ]
 
 [workspace.package]
@@ -42,6 +43,8 @@ tonic-prost-build = "0.14"
 prost = "0.14"
 axum = { version = "0.8", features = ["http2"] }
 etcd-client = "0.21"
+futures = "0.3"
+tokio-stream = "0.1"
 
 # Codecs / hashing / integrity
 xxhash-rust = { version = "0.8", features = ["xxh3"] }

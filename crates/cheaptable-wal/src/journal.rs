@@ -33,6 +33,7 @@ use tokio::sync::oneshot;
 
 use crate::frame::{Frame, FrameFlags, FrameHeader, HEADER_LEN, TRAILER_LEN};
 use crate::io::{AlignedBuf, BLOCK, IoBackend, IoMode, SegmentFile, align_up, backend};
+use crate::reader::TailReader;
 use crate::recovery::{self, LiveSegment};
 use crate::segment::{
     create_prezeroed, create_sparse, segment_file_name, spare_file_name, sync_dir,
@@ -86,6 +87,23 @@ pub struct WalConfig {
     /// Pre-zeroed (or recycled) segments kept ready for rotation.
     pub spare_segments: usize,
     pub io: IoMode,
+    /// Fault injection (tests, chaos): extra latency before every write +
+    /// `fdatasync`, like a slow disk. Shared by every clone of the config.
+    pub sync_delay: SyncDelay,
+}
+
+/// A delay added to every flush; adjustable while the journal runs.
+#[derive(Debug, Clone, Default)]
+pub struct SyncDelay(Arc<AtomicU64>);
+
+impl SyncDelay {
+    pub fn set(&self, d: Duration) {
+        self.0.store(d.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Relaxed))
+    }
 }
 
 impl Default for WalConfig {
@@ -96,6 +114,7 @@ impl Default for WalConfig {
             segment_bytes: 64 * 1024 * 1024,
             spare_segments: 1,
             io: IoMode::Auto,
+            sync_delay: SyncDelay::default(),
         }
     }
 }
@@ -200,6 +219,7 @@ impl DurableAck {
 #[derive(Clone)]
 pub struct Wal {
     tx: Sender<Request>,
+    dir: Arc<PathBuf>,
     shared: Arc<Shared>,
     writer: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
@@ -220,6 +240,26 @@ impl Wal {
         tokio::task::spawn_blocking(move || Self::open_blocking(&dir, config, flushed_lsn))
             .await
             .map_err(|e| WalError::Io(std::io::Error::other(e)))?
+    }
+
+    /// Opens a backup's journal (sink mode, FR-1.4): keeps every frame on disk,
+    /// whatever LSN the log starts at (the Primary's `TRUNCATE`s reclaim the
+    /// front), and starts an empty journal at LSN 1.
+    pub async fn open_sink(
+        dir: impl Into<PathBuf>,
+        config: WalConfig,
+    ) -> Result<(Wal, Recovery), WalError> {
+        let dir = dir.into();
+        tokio::task::spawn_blocking(move || {
+            fs::create_dir_all(&dir)?;
+            let first = crate::segment::list_dir(&dir)?
+                .segments
+                .first()
+                .map(|s| s.0);
+            Self::open_blocking(&dir, config, first.map_or(0, |s| s.saturating_sub(1)))
+        })
+        .await
+        .map_err(|e| WalError::Io(std::io::Error::other(e)))?
     }
 
     /// Blocking form of [`Wal::open`].
@@ -341,6 +381,7 @@ impl Wal {
         Ok((
             Wal {
                 tx,
+                dir: Arc::new(dir.to_path_buf()),
                 shared,
                 writer: Arc::new(Mutex::new(Some(handle))),
             },
@@ -422,6 +463,17 @@ impl Wal {
 
     pub fn durable_position(&self) -> Position {
         *self.shared.durable.lock().unwrap()
+    }
+
+    /// The journal's directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Reads this journal's frames back from disk, from `from_lsn` on; see
+    /// [`TailReader`]. Bound each read by [`Self::durable_position`].
+    pub fn reader(&self, from_lsn: Lsn) -> TailReader {
+        TailReader::new(self.dir.as_path(), from_lsn)
     }
 
     pub fn stats(&self) -> WalStats {
@@ -585,6 +637,7 @@ impl Writer {
                     let crc = crc32c::crc32c(&payload).to_le_bytes();
                     let r = self.stage(
                         epoch,
+                        epoch,
                         self.next_lsn,
                         ts,
                         &[&header.encode(), &payload, &crc],
@@ -599,7 +652,7 @@ impl Writer {
                 } => {
                     let r = self
                         .check_raw(epoch, lsn, &frame)
-                        .and_then(|ts| self.stage(epoch, lsn, ts, &[&frame]));
+                        .and_then(|(fe, ts)| self.stage(epoch, fe, lsn, ts, &[&frame]));
                     self.enqueue(tx, r);
                 }
                 Request::Truncate { lsn, tx } => {
@@ -645,10 +698,26 @@ impl Writer {
         }
     }
 
-    /// Validates a replicated frame; returns its timestamp.
-    fn check_raw(&self, epoch: u64, lsn: Lsn, frame: &[u8]) -> Result<u64, WalError> {
+    /// Validates a replicated frame written at most at `epoch` (a primary's
+    /// frames are at its epoch; a backup's stream re-sends earlier ones as is);
+    /// returns its epoch and timestamp.
+    fn check_raw(&self, epoch: u64, lsn: Lsn, frame: &[u8]) -> Result<(u64, u64), WalError> {
         let (f, n) = Frame::decode(frame)?;
-        if n != frame.len() || f.header.epoch != epoch || f.header.lsn != lsn {
+        if epoch < self.accepted_epoch {
+            return Err(WalError::StaleEpoch {
+                frame: epoch,
+                accepted: self.accepted_epoch,
+            });
+        }
+        let last = self
+            .staged_last
+            .unwrap_or_else(|| *self.shared.durable.lock().unwrap())
+            .epoch;
+        if n != frame.len()
+            || f.header.epoch > epoch
+            || f.header.epoch < last
+            || f.header.lsn != lsn
+        {
             return Err(WalError::FrameMismatch { epoch, lsn });
         }
         if lsn != self.next_lsn {
@@ -657,18 +726,27 @@ impl Writer {
                 got: lsn,
             });
         }
-        Ok(f.header.timestamp_ms)
+        Ok((f.header.epoch, f.header.timestamp_ms))
     }
 
     /// Appends one encoded frame (given as parts) to the staging buffer, rotating to a
-    /// new segment first if it does not fit.
-    fn stage(&mut self, epoch: u64, lsn: Lsn, ts: u64, parts: &[&[u8]]) -> Result<Lsn, WalError> {
+    /// new segment first if it does not fit. `writer` is the epoch of whoever
+    /// appends it (checked against, and raising, the accepted epoch); `epoch`
+    /// the frame's own.
+    fn stage(
+        &mut self,
+        writer: u64,
+        epoch: u64,
+        lsn: Lsn,
+        ts: u64,
+        parts: &[&[u8]],
+    ) -> Result<Lsn, WalError> {
         if let Some(e) = &self.poisoned {
             return Err(WalError::Poisoned(e.clone()));
         }
-        if epoch < self.accepted_epoch {
+        if writer < self.accepted_epoch {
             return Err(WalError::StaleEpoch {
-                frame: epoch,
+                frame: writer,
                 accepted: self.accepted_epoch,
             });
         }
@@ -694,7 +772,7 @@ impl Writer {
             self.staging.extend_from_slice(p);
         }
         self.active.as_mut().unwrap().end += len as u64;
-        self.accepted_epoch = epoch;
+        self.accepted_epoch = writer;
         self.next_lsn = lsn + 1;
         self.last_ts = self.last_ts.max(ts);
         self.staged_last = Some(Position { epoch, lsn });
@@ -707,6 +785,10 @@ impl Writer {
         let Some(last) = self.staged_last.take() else {
             return;
         };
+        let delay = self.cfg.sync_delay.get();
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
         let active = self.active.as_mut().expect("active segment");
         let buf = self.staging.padded();
         let n = buf.len() as u64;

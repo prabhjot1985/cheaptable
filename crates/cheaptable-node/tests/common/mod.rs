@@ -55,6 +55,7 @@ pub fn options(wal_root: &Path) -> NodeOptions {
             ..ShardStoreConfig::default()
         },
         maintenance_interval: Duration::from_millis(100),
+        ..NodeOptions::new(wal_root)
     }
 }
 

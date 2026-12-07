@@ -17,7 +17,7 @@ use cheaptable_meta::{MetaStore, RoutingEntry, ShardRecord, TableRecord, TenantR
 use cheaptable_node::{ClusterAgent, ClusterConfig, Node, NodeOptions, server};
 use cheaptable_proto::v1 as pb;
 use cheaptable_storage::ShardStoreConfig;
-use cheaptable_wal::{IoMode, WalConfig};
+use cheaptable_wal::{IoMode, SyncDelay, WalConfig};
 use pb::admin_client::AdminClient;
 use pb::cluster_admin_client::ClusterAdminClient;
 use pb::data_plane_client::DataPlaneClient;
@@ -99,6 +99,8 @@ pub struct TestNode {
     pub node: Arc<Node>,
     pub agent: Option<ClusterAgent>,
     pub wal_root: PathBuf,
+    /// Slows every WAL `fdatasync` on this node (a slow disk).
+    pub sync_delay: SyncDelay,
     served: Served,
 }
 
@@ -248,11 +250,13 @@ impl Cluster {
 
     async fn start_node_with(&mut self, id: &str, az: &str, endpoints: Vec<String>) {
         let wal_root = self.wal_root(id);
+        let sync_delay = SyncDelay::default();
         let opts = NodeOptions {
             wal_root: wal_root.clone(),
             wal_config: WalConfig {
                 segment_bytes: 1024 * 1024,
                 io: IoMode::Auto,
+                sync_delay: sync_delay.clone(),
                 ..WalConfig::default()
             },
             store_config: ShardStoreConfig {
@@ -260,6 +264,9 @@ impl Cluster {
                 ..ShardStoreConfig::default()
             },
             maintenance_interval: Duration::from_millis(200),
+            // A write that cannot reach a backup fails fast.
+            write_timeout: Duration::from_secs(3),
+            ..NodeOptions::new(&wal_root)
         };
         let node = Node::new(Arc::clone(&self.os), None, opts);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,6 +298,7 @@ impl Cluster {
                 node,
                 agent: Some(agent),
                 wal_root,
+                sync_delay,
                 served: Served {
                     addr,
                     stop: Some(tx),
@@ -341,11 +349,34 @@ impl Cluster {
     /// Crash: stop serving and heartbeating without flushing; the lease expires.
     pub async fn crash_node(&mut self, id: &str) {
         let mut n = self.nodes.remove(id).expect("node");
+        // Fail open streams (replication) too, which outlive the listener.
+        n.node.kill().await;
         n.served.stop().await;
         if let Some(a) = n.agent.take() {
             a.abort().await;
         }
         // Dropping the node drops its shards without a flush, like SIGKILL.
+    }
+
+    /// Partitions node `id` from the other nodes (replication and fencing in
+    /// both directions), or heals it. Its API and etcd links are unaffected.
+    pub fn cut_peers(&self, id: &str, cut: bool) {
+        self.nodes[id].node.peers().set_cut(cut);
+    }
+
+    /// A data-plane client of node `id` itself, whatever the routes say.
+    pub async fn data_plane(&self, id: &str) -> DataPlaneClient<Channel> {
+        DataPlaneClient::connect(format!("http://{}", self.nodes[id].addr()))
+            .await
+            .unwrap()
+    }
+
+    pub async fn shard(&self, table_id: &str, shard_id: u32) -> ShardRecord {
+        self.shards(table_id)
+            .await
+            .into_iter()
+            .find(|s| s.shard_id == shard_id)
+            .expect("shard")
     }
 
     pub async fn table(&self, tenant: &str, name: &str) -> Option<TableRecord> {

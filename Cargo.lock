@@ -338,6 +338,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cheaptable-chaos"
+version = "0.1.0"
+dependencies = [
+ "cheaptable-control",
+ "cheaptable-core",
+ "cheaptable-integration-tests",
+ "cheaptable-meta",
+ "cheaptable-proto",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
 name = "cheaptable-compactor"
 version = "0.1.0"
 dependencies = [
@@ -427,6 +440,7 @@ dependencies = [
  "cheaptable-storage",
  "cheaptable-wal",
  "clap",
+ "futures",
  "libc",
  "serde",
  "serde_json",
@@ -434,6 +448,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tonic",
  "tracing",
  "tracing-subscriber",
@@ -456,6 +471,7 @@ dependencies = [
  "bytes",
  "cheaptable-core",
  "foyer",
+ "futures",
  "slatedb",
  "tempfile",
  "thiserror 2.0.21",

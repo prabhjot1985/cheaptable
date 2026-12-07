@@ -24,10 +24,15 @@
 //!   those writes are lost. TODO(valkvork): stop the node's instance before a
 //!   forced move. Other hardening options are listed in docs/build-plan.md.
 //! * **Assignments:** a watch on `shards/` keeps every record naming this node.
-//!   The node hosts a shard when it is the primary (or Non-HA owner) and the
-//!   shard is `CREATING` or `ACTIVE`, at the record's epoch. As a backup it only
-//!   acknowledges the assignment until M3 adds the WAL sink. A `MOVING` shard is
-//!   opened only after the controller confirms the previous primary released it.
+//!   The node serves a shard when it is the primary (or Non-HA owner) and the
+//!   shard is `CREATING` or `ACTIVE`, at the record's epoch; an HA primary
+//!   reports `READY` once its WAL tail is replicated. As an HA backup it keeps
+//!   the shard's WAL ([`crate::backup`]); while a shard is `FENCING` every log
+//!   member, the old primary included, holds its WAL that way and serves
+//!   nothing. A primary that already opened at its epoch reports `NEEDS_EPOCH`
+//!   so the controller moves it to a new one. A `MOVING` shard is opened only
+//!   after the controller confirms the previous primary released it.
+//! * **Peers:** a watch on `nodes/` keeps every node's replication address.
 //! * **Release:** a shard the node no longer owns is closed (in-flight writes
 //!   finish, the MemTable is flushed to S3), its WAL directory is deleted, and its
 //!   report withdrawn: that withdrawal is what lets the new primary open it. If
@@ -169,6 +174,7 @@ impl ClusterAgent {
         let lease_task = tokio::spawn(lease_loop(Arc::clone(&shared), lease, rx.clone()));
         let tasks = vec![
             tokio::spawn(watch_loop(Arc::clone(&shared), rx.clone())),
+            tokio::spawn(peers_loop(Arc::clone(&shared), rx.clone())),
             tokio::spawn(reconcile_loop(Arc::clone(&shared), rx)),
         ];
         Ok(Self {
@@ -225,7 +231,11 @@ impl Shared {
             node_id: self.cfg.node_id.clone(),
             az: self.cfg.az.clone(),
             grpc_addr: self.cfg.grpc_addr.clone(),
-            wal_addr: self.cfg.wal_addr.clone(),
+            wal_addr: if self.cfg.wal_addr.is_empty() {
+                self.cfg.grpc_addr.clone()
+            } else {
+                self.cfg.wal_addr.clone()
+            },
             pool: self.cfg.pool,
             dedicated_tenant_id: self.cfg.dedicated_tenant_id.clone(),
             state,
@@ -336,6 +346,55 @@ async fn lease_loop(s: Arc<Shared>, mut lease: i64, mut stop: watch::Receiver<bo
     }
 }
 
+/// Keeps the node's [`crate::PeerDirectory`] filled with every node's
+/// replication address. Entries are never removed: a peer whose lease lapsed
+/// may still be up.
+async fn peers_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+    let prefix = s.meta.keys().nodes();
+    let peers = Arc::clone(s.node.peers());
+    let learn = |n: &NodeRecord| {
+        let addr = if n.wal_addr.is_empty() {
+            &n.grpc_addr
+        } else {
+            &n.wal_addr
+        };
+        peers.set(&n.node_id, addr);
+    };
+    loop {
+        let run = async {
+            let snap = s.meta.snapshot(&prefix).await?;
+            for kv in &snap.kvs {
+                if let Ok(v) = kv.decode::<NodeRecord>() {
+                    learn(&v.value);
+                }
+            }
+            s.wake.notify_one();
+            let mut w = s.meta.watch(&prefix, snap.revision + 1).await?;
+            loop {
+                for ev in w.next().await? {
+                    if let WatchEvent::Put(kv) = ev
+                        && let Ok(v) = kv.decode::<NodeRecord>()
+                    {
+                        learn(&v.value);
+                    }
+                }
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), MetaError>(())
+        };
+        tokio::select! {
+            r = run => if let Err(e) = r {
+                tracing::debug!(error = %e, "node watch failed; resyncing");
+            },
+            _ = stop.changed() => return,
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            _ = stop.changed() => return,
+        }
+    }
+}
+
 /// Keeps `assignments` equal to the records naming this node.
 async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
     let prefix = s.meta.keys().shards();
@@ -404,7 +463,9 @@ async fn watch_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
 /// What this node should do with a shard.
 #[derive(Clone)]
 enum Desire {
+    /// Serve it: Non-HA owner or HA primary.
     Host(ShardRecord),
+    /// Keep its WAL as an HA backup (also every log member while `FENCING`).
     Backup(ShardRecord),
 }
 
@@ -424,6 +485,20 @@ fn params(r: &ShardRecord) -> ShardParams {
         },
         default_ttl_ms: r.default_ttl_sec.saturating_mul(1000),
         idle_park_after: Some(Duration::from_secs(r.idle_park_after_seconds)),
+        replicas: r.ha_mode.is_ha().then(|| r.replicas.clone()),
+    }
+}
+
+fn desire(r: &ShardRecord, me: &str) -> Option<Desire> {
+    match (r.role_of(me), r.state) {
+        (Some(Role::Primary | Role::NonHaOwner), ShardState::Creating | ShardState::Active) => {
+            Some(Desire::Host(r.clone()))
+        }
+        (Some(Role::Backup), ShardState::Creating | ShardState::Active | ShardState::Moving) => {
+            Some(Desire::Backup(r.clone()))
+        }
+        (Some(_), ShardState::Fencing) if r.ha_mode.is_ha() => Some(Desire::Backup(r.clone())),
+        _ => None,
     }
 }
 
@@ -440,6 +515,21 @@ struct Local {
     /// Shards another writer claimed (SlateDB `Fenced`), by the epoch this node
     /// held: never reopened at that epoch.
     fenced: HashMap<Key, u64>,
+}
+
+impl Local {
+    fn backoff(&mut self, key: &Key) {
+        let n = self.retry_at.get(key).map_or(0, |(_, n)| *n) + 1;
+        let backoff = Duration::from_millis(250 * (1 << n.min(6)));
+        self.retry_at
+            .insert(key.clone(), (Instant::now() + backoff, n));
+    }
+
+    fn waiting(&self, key: &Key) -> bool {
+        self.retry_at
+            .get(key)
+            .is_some_and(|(at, _)| Instant::now() < *at)
+    }
 }
 
 async fn reconcile_loop(s: Arc<Shared>, mut stop: watch::Receiver<bool>) {
@@ -480,20 +570,11 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         .collect();
     let mut desired: HashMap<Key, Desire> = HashMap::new();
     for r in assigned.values() {
-        let key = (r.table_id.clone(), r.shard_id);
-        match (r.role_of(me), r.state) {
-            (Some(Role::Primary | Role::NonHaOwner), ShardState::Creating | ShardState::Active) => {
-                desired.insert(key, Desire::Host(r.clone()));
-            }
-            (
-                Some(Role::Backup),
-                ShardState::Creating | ShardState::Active | ShardState::Moving,
-            ) => {
-                desired.insert(key, Desire::Backup(r.clone()));
-            }
-            _ => {}
+        if let Some(d) = desire(r, me) {
+            desired.insert((r.table_id.clone(), r.shard_id), d);
         }
     }
+    let hosts = |k: &Key| matches!(desired.get(k), Some(Desire::Host(_)));
 
     // 0. Drop shards another writer claimed. Their WAL tail can never reach S3.
     for sh in node.shards() {
@@ -506,10 +587,15 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         let _ = node.close_shard(&key.0, key.1).await;
         local.fenced.insert(key.clone(), sh.epoch);
         local.pending_release.remove(&key);
+        if desired.contains_key(&key) {
+            // Still a log member (e.g. now a backup): keep the WAL.
+            continue;
+        }
         finish_release(s, local, &key).await;
     }
 
-    // 1. Close what this node must not host (any more, or at this epoch).
+    // 1. Close what this node must not serve (any more, or at this epoch). A
+    //    shard it now backs up (demoted, or FENCING) keeps its WAL.
     let mut closing = JoinSet::new();
     for sh in node.shards() {
         let key = (sh.table_id.clone(), sh.shard_id());
@@ -520,18 +606,10 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         if keep {
             continue;
         }
-        let releasing = !matches!(desired.get(&key), Some(Desire::Host(_)));
-        let p = ShardParams {
-            tenant_id: sh.tenant_id.clone(),
-            table_id: sh.table_id.clone(),
-            range: sh.range,
-            epoch: sh.epoch,
-            sync: sh.sync,
-            default_ttl_ms: sh.default_ttl_ms(),
-            idle_park_after: None,
-        };
+        let releasing = !desired.contains_key(&key);
+        let p = sh.params();
         if let Some(why) = sh.failure() {
-            tracing::warn!(table = %sh.table_id, shard = sh.shard_id(), %why, "reopening failed shard");
+            tracing::warn!(table = %sh.table_id, shard = sh.shard_id(), %why, "closing failed shard");
         }
         let node = Arc::clone(node);
         closing.spawn(async move {
@@ -550,7 +628,9 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
                 tracing::error!(table = %key.0, shard = key.1,
                     "another node took over this shard; dropping writes not yet in S3");
                 local.fenced.insert(key.clone(), p.epoch);
-                finish_release(s, local, &key).await;
+                if releasing {
+                    finish_release(s, local, &key).await;
+                }
             }
             Some(Err(e)) if releasing && fresh && !awaited.contains(&key) => {
                 // Nobody waits for this flush: the shard was handed over without
@@ -561,7 +641,7 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             }
             Some(Err(e)) => {
                 tracing::error!(table = %key.0, shard = key.1, error = %e,
-                    "closing shard failed; keeping its WAL and retrying");
+                    "closing shard failed; keeping its WAL");
                 if releasing {
                     local.pending_release.insert(key.clone(), p);
                     report(
@@ -575,6 +655,19 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             }
         }
     }
+    // 1b. Stop backing up shards this node is no longer a member of.
+    for b in node.backups() {
+        let key = (b.table_id.clone(), b.shard_id);
+        if desired.contains_key(&key) {
+            continue;
+        }
+        if let Some(Err(e)) = node.close_backup(&key.0, key.1).await {
+            tracing::warn!(table = %key.0, shard = key.1, error = %e, "closing backup failed");
+        }
+        if fresh {
+            finish_release(s, local, &key).await;
+        }
+    }
 
     if !fresh {
         return;
@@ -582,8 +675,8 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
 
     // 2. Retry releases whose flush failed: reopen from the WAL, close again.
     for (key, p) in std::mem::take(&mut local.pending_release) {
-        if matches!(desired.get(&key), Some(Desire::Host(_))) {
-            continue; // owned again: the open below replays the WAL
+        if desired.contains_key(&key) {
+            continue; // a member again: the WAL stays
         }
         if !awaited.contains(&key) {
             tracing::error!(table = %key.0, shard = key.1,
@@ -608,15 +701,22 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         }
     }
 
-    // 3. Delete WAL directories of shards this node neither hosts nor owns.
+    // 3. Delete WAL directories of shards this node neither hosts nor holds.
     let hosted: HashSet<Key> = node
         .shards()
         .iter()
         .map(|sh| (sh.table_id.clone(), sh.shard_id()))
+        .chain(
+            node.backups()
+                .iter()
+                .map(|b| (b.table_id.clone(), b.shard_id)),
+        )
         .collect();
     for key in node.local_wal_dirs() {
-        let owned = matches!(desired.get(&key), Some(Desire::Host(_)));
-        if !owned && !hosted.contains(&key) && !local.pending_release.contains_key(&key) {
+        if !desired.contains_key(&key)
+            && !hosted.contains(&key)
+            && !local.pending_release.contains_key(&key)
+        {
             tracing::info!(table = %key.0, shard = key.1, "removing WAL of a shard this node no longer owns");
             if let Err(e) = node.remove_wal(&key.0, key.1) {
                 tracing::warn!(error = %e, "removing WAL directory failed");
@@ -624,13 +724,31 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         }
     }
 
-    // 4. Open what this node must host.
+    // 4. Open what this node must serve, and back up what it must hold.
     local
         .fenced
         .retain(|k, e| matches!(desired.get(k), Some(Desire::Host(r)) if r.epoch <= *e));
     let mut opening = JoinSet::new();
     for (key, d) in &desired {
-        let Desire::Host(r) = d else { continue };
+        let r = match d {
+            Desire::Host(r) => r,
+            Desire::Backup(r) => {
+                if node
+                    .backup(&key.0, key.1)
+                    .is_some_and(|b| b.accepted_epoch() >= r.epoch)
+                    || local.waiting(key)
+                {
+                    continue;
+                }
+                let node = Arc::clone(node);
+                let (key, r) = (key.clone(), r.clone());
+                opening.spawn(async move {
+                    let res = node.open_backup(&key.0, key.1, r.epoch).await.map(|_| ());
+                    (key, r, res)
+                });
+                continue;
+            }
+        };
         if node
             .release_floor(&key.0, key.1)
             .is_some_and(|f| r.epoch < f)
@@ -668,37 +786,40 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             if sh.default_ttl_ms() != ttl {
                 sh.set_default_ttl_ms(ttl);
             }
+            sh.set_replicas(&r.replicas);
             continue;
         }
-        if local
-            .retry_at
-            .get(key)
-            .is_some_and(|(at, _)| Instant::now() < *at)
-        {
+        if local.waiting(key) {
             continue;
         }
         let node = Arc::clone(node);
         let (key, r) = (key.clone(), r.clone());
         opening.spawn(async move {
-            let res = node.open_shard(params(&r)).await;
+            let res = node.open_shard(params(&r)).await.map(|sh| {
+                tracing::info!(table = %r.table_name, shard = r.shard_id, epoch = r.epoch,
+                    replayed = sh.recovery.replayed, ha = sh.is_ha(), "hosting shard");
+            });
             (key, r, res)
         });
     }
     while let Some(Ok((key, r, res))) = opening.join_next().await {
         let role = r.role_of(me).unwrap_or(Role::Primary);
         match res {
-            Ok(sh) => {
+            Ok(()) => {
                 local.retry_at.remove(&key);
-                tracing::info!(table = %r.table_name, shard = r.shard_id, epoch = r.epoch,
-                    replayed = sh.recovery.replayed, "hosting shard");
+            }
+            Err(crate::error::NodeError::NeedsEpoch { epoch }) => {
+                local.backoff(&key);
+                tracing::warn!(table = %r.table_name, shard = r.shard_id, epoch,
+                    "this primary already opened at its epoch; asking for a failover");
+                let mut rep = ready_report(me, &key, epoch, role, 0);
+                rep.state = ReportState::NeedsEpoch;
+                report(s, local, &key, rep).await;
             }
             Err(e) => {
-                let n = local.retry_at.get(&key).map_or(0, |(_, n)| *n) + 1;
-                let backoff = Duration::from_millis(250 * (1 << n.min(6)));
-                local
-                    .retry_at
-                    .insert(key.clone(), (Instant::now() + backoff, n));
-                tracing::warn!(table = %r.table_name, shard = r.shard_id, error = %e, "opening shard failed");
+                local.backoff(&key);
+                tracing::warn!(table = %r.table_name, shard = r.shard_id, error = %e,
+                    ?role, "opening shard failed");
                 report(
                     s,
                     local,
@@ -710,23 +831,33 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
         }
     }
 
-    // 5. Reports: READY for every hosted shard and backup assignment.
+    // 5. Reports: READY for every shard served (an HA primary once ready) and
+    //    every backup held.
     let mut want: HashMap<Key, ShardReport> = HashMap::new();
     for sh in node.shards() {
         let key = (sh.table_id.clone(), sh.shard_id());
         let Some(Desire::Host(r)) = desired.get(&key) else {
             continue;
         };
+        if !sh.is_ready() {
+            continue;
+        }
         let role = r.role_of(me).unwrap_or(Role::Primary);
         want.insert(
             key.clone(),
             ready_report(me, &key, sh.epoch, role, sh.applied_lsn()),
         );
     }
-    for (key, d) in &desired {
-        if let Desire::Backup(r) = d {
-            want.insert(key.clone(), ready_report(me, key, r.epoch, Role::Backup, 0));
-        }
+    for b in node.backups() {
+        let key = (b.table_id.clone(), b.shard_id);
+        let Some(Desire::Backup(r)) = desired.get(&key) else {
+            continue;
+        };
+        let lsn = b.position().await.map_or(0, |p| p.lsn);
+        want.insert(
+            key.clone(),
+            ready_report(me, &key, r.epoch, Role::Backup, lsn),
+        );
     }
     for (key, rep) in &want {
         let same = local.reports.get(key).is_some_and(|cur| {
@@ -736,8 +867,8 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             report(s, local, key, rep.clone()).await;
         }
     }
-    // Withdraw reports for shards neither hosted, backed up, failing to open,
-    // nor waiting for a release retry.
+    // Withdraw reports for shards neither served, backed up, failing to open
+    // (or asking for a new epoch), nor waiting for a release retry.
     let stale: Vec<Key> = local
         .reports
         .keys()
@@ -745,8 +876,8 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             !want.contains_key(*k)
                 && !local.pending_release.contains_key(*k)
                 && !local.fenced.contains_key(*k)
-                && !(matches!(desired.get(*k), Some(Desire::Host(_)))
-                    && local.retry_at.contains_key(*k))
+                && !(desired.contains_key(*k) && local.retry_at.contains_key(*k))
+                && !(hosts(k) && node.shard(&k.0, k.1).is_some())
         })
         .cloned()
         .collect();

@@ -24,9 +24,10 @@ struct Args {
     /// gRPC DataPlane + `/healthz` listener. Port 0 picks a free port.
     #[arg(long, env = "CT_LISTEN", default_value = "0.0.0.0:7400")]
     listen: SocketAddr,
-    /// Replication listener (M3; unused until then).
-    #[arg(long, env = "CT_WAL_LISTEN", default_value = "0.0.0.0:7401")]
-    wal_listen: SocketAddr,
+    /// Separate replication listener (`Replication` gRPC between nodes). The API
+    /// port always serves it too; without this flag peers use the API port.
+    #[arg(long, env = "CT_WAL_LISTEN")]
+    wal_listen: Option<SocketAddr>,
     #[arg(long, env = "CT_WAL_DIR", default_value = "./data/wal")]
     wal_dir: PathBuf,
     /// `auto` (io_uring when available), `std` or `uring`.
@@ -46,7 +47,7 @@ struct Args {
     /// listen address, with 127.0.0.1 for an unspecified IP.
     #[arg(long, env = "CT_ADVERTISE_ADDR")]
     advertise_addr: Option<String>,
-    /// Replication address published for peers (M3); like `--advertise-addr`.
+    /// Replication address published for peers; like `--advertise-addr`.
     #[arg(long, env = "CT_WAL_ADVERTISE_ADDR")]
     wal_advertise_addr: Option<String>,
     /// Placement pool: `shared`, or `dedicated` with `--dedicated-tenant-id`.
@@ -178,6 +179,14 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let local = listener.local_addr()?;
+    let wal_listener = match args.wal_listen {
+        Some(addr) => Some(tokio::net::TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let wal_port = match &wal_listener {
+        Some(l) => l.local_addr()?.port(),
+        None => local.port(),
+    };
     let advertise = |a: &Option<String>, port: u16| {
         a.clone().unwrap_or_else(|| {
             if local.ip().is_unspecified() {
@@ -196,7 +205,10 @@ async fn main() -> anyhow::Result<()> {
             &args.az,
             advertise(&args.advertise_addr, local.port()),
         );
-        cfg.wal_addr = advertise(&args.wal_advertise_addr, args.wal_listen.port());
+        cfg.wal_addr = match (&args.wal_advertise_addr, &wal_listener) {
+            (None, None) => cfg.grpc_addr.clone(),
+            (a, _) => advertise(a, wal_port),
+        };
         cfg.pool = pool;
         cfg.dedicated_tenant_id = args.dedicated_tenant_id.clone();
         cfg.max_shards = args.max_shards;
@@ -204,9 +216,20 @@ async fn main() -> anyhow::Result<()> {
         cfg.nvme_total_bytes = args.nvme_total_bytes;
         Some(ClusterAgent::start(Arc::clone(&node), meta, cfg).await?)
     };
+    let (stop_repl, repl_stopped) = tokio::sync::oneshot::channel::<()>();
+    let repl = wal_listener.map(|l| {
+        tracing::info!(replication = ?l.local_addr().ok(), "replication listener up");
+        tokio::spawn(server::serve_replication(l, Arc::clone(&node), async {
+            let _ = repl_stopped.await;
+        }))
+    });
     // Tests and scripts wait for this line (it carries the real port for `:0`).
     println!("listening on {local}");
     server::serve(listener, Arc::clone(&node), shutdown_signal()).await?;
+    let _ = stop_repl.send(());
+    if let Some(repl) = repl {
+        let _ = repl.await;
+    }
 
     tracing::info!("shutting down: flushing shards to S3");
     match agent {

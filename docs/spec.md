@@ -245,6 +245,15 @@ When a Primary node's `etcd` lease (`/cheaptable/v1/nodes/<primary_id>`) expires
    * Controller commits `etcd` `Txn` updating `/shards/...` and `/routing/...` with `primary_node_id = winner`, `epoch = E + 1`, `state = ACTIVE`.
 5. **Schedule Replica Healing:** After a `30s` grace timer (in case the dead node only rebooted transiently), if the dead node has not re-registered, controller selects a healthy node in the missing AZ, sets `state = CATCHING_UP`, and instructs the new Primary to stream active WAL tail `[manifest.flushed_lsn .. current_lsn]` to bring replication back to 3-of-3.
 
+**As built (M3).** The steps above hold, with these refinements:
+* **Triggers:** an `ACTIVE` HA shard fails over when its primary's lease expired, when its primary reopened and reports `NEEDS_EPOCH` (a node may open an HA primary at an epoch at most once: it claims `claims/<epoch>` in S3 with put-if-absent before writing a frame), or when its primary is force-drained.
+* **Fence a majority, not just the backups:** while `FENCING` every member (old primary included) serves as a backup at `E + 1`, and the controller fences each one it can reach. It promotes once a majority (2 of 3) answered and `failover_lease_wait` (600 ms, longer than the primary's 500 ms read lease) passed since the last answer. A write is acked only once it is on the primary and one backup (a majority), so any fenced majority holds every acked write in its longest log, and no majority is left to ack at `E`. The winner is a live member whose `(last_epoch, last_lsn)` is the highest of some majority of answers, preferring the old primary on ties and never a force-drained node.
+* **No `PromoteShard` RPC or controller-driven tail reconciliation:** promotion is the etcd commit (`primary_node_id`, `ACTIVE`, route). The new primary replays its local WAL, appends an empty marker frame at `E + 1` and applies nothing until that marker reached a backup. It replicates its log to the others (resuming a backup whose last frame it shares, else resetting it to its S3 point), so a lagging member catches up from the new primary.
+* **Quorum before apply:** a frame reaches SlateDB (and so S3) only after the primary's and one backup's `fdatasync`; S3 never gets ahead of the log a failover would keep. A stale writer that SlateDB fences while no higher claim exists (an older primary of the same epoch range) reopens and replays instead of dropping its WAL.
+* **Reads** are served only while a backup confirmed the primary's epoch within the read lease (heartbeats every 100 ms).
+* **Healing** replaces a backup whose node has been down for `heal_grace` (30 s) with a node in its AZ when there is one; the new backup is reset to the primary's S3 point and copies the tail. The shard runs with one backup fewer until it caught up (follow-up: add first, then remove).
+* Non-HA shards still need a forced drain to leave a dead node (follow-up: automatic Non-HA failover from S3).
+
 ---
 
 ## 6. Table Lifecycle & Data Plane API Semantics

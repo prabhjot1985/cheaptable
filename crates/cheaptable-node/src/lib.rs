@@ -5,15 +5,21 @@
 //! [`config::StaticConfig`] (single node, M1) or from the control plane through
 //! etcd ([`cluster`], M2).
 //!
-//! TODO(M3): ReplicationService (Primary fan-out, Backup sink, fencing).
+//! HA tables (M3): an HA primary replicates every frame to two backups
+//! ([`primary`]); backups keep only the WAL ([`backup`]); [`replication`]
+//! serves both ends and the controller's failover fencing.
+//!
 //! TODO(M4): mTLS, REST alongside gRPC, TenantContext auth, WFQ.
 
+pub mod backup;
 pub mod cluster;
 pub mod config;
 pub mod error;
 pub mod node;
 pub mod node_control;
 pub mod ops;
+pub mod primary;
+pub mod replication;
 pub mod server;
 pub mod service;
 pub mod shard;
@@ -22,3 +28,4 @@ pub use cluster::{ClusterAgent, ClusterConfig};
 pub use config::{StaticConfig, TableConfig, WalSync};
 pub use error::{NodeError, Result};
 pub use node::{Node, NodeOptions, ShardParams};
+pub use replication::{PeerDirectory, ReplConfig};

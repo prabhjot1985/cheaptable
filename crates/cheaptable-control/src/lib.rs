@@ -1,10 +1,8 @@
 //! Control plane (spec §4.2, §5, §6): leader election, AZ-aware placement, the
 //! table lifecycle (`CreateTable` saga, update, delete) and cluster operations
 //! (`ListNodes`, `DrainNode`, `GetShardMap`), all against the etcd schema in
-//! `cheaptable-meta`.
-//!
-//! TODO(M3): failover state machine (FENCING -> FenceAndQueryTail -> PromoteShard
-//! -> ACTIVE) and replica healing.
+//! `cheaptable-meta`, plus HA failover (`FENCING` -> `FenceAndQueryTail` on a
+//! majority -> promote the longest log -> `ACTIVE`) and replica healing.
 
 pub mod controller;
 pub mod error;

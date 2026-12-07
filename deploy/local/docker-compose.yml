@@ -74,6 +74,8 @@ services:
       CT_LISTEN: 0.0.0.0:7400
       # Published so that clients on the host can follow the routing table.
       CT_ADVERTISE_ADDR: 127.0.0.1:7401
+      # Peers replicate over the compose network (the API port serves it).
+      CT_WAL_ADVERTISE_ADDR: node-1:7400
       CT_WAL_DIR: /wal
       CT_S3_BUCKET: cheaptable
       CT_S3_REGION: us-east-1
@@ -86,21 +88,21 @@ services:
     depends_on: [etcd-1, etcd-2, etcd-3, localstack]
   node-2:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-2, CT_AZ: sim-az-a, CT_ADVERTISE_ADDR: "127.0.0.1:7402" }
+    environment: { <<: *node-env, CT_NODE_ID: node-2, CT_AZ: sim-az-a, CT_ADVERTISE_ADDR: "127.0.0.1:7402", CT_WAL_ADVERTISE_ADDR: "node-2:7400" }
     ports: ["7402:7400"]
   node-3:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-3, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7403" }
+    environment: { <<: *node-env, CT_NODE_ID: node-3, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7403", CT_WAL_ADVERTISE_ADDR: "node-3:7400" }
     ports: ["7403:7400"]
   node-4:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-4, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7404" }
+    environment: { <<: *node-env, CT_NODE_ID: node-4, CT_AZ: sim-az-b, CT_ADVERTISE_ADDR: "127.0.0.1:7404", CT_WAL_ADVERTISE_ADDR: "node-4:7400" }
     ports: ["7404:7400"]
   node-5:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-5, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7405" }
+    environment: { <<: *node-env, CT_NODE_ID: node-5, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7405", CT_WAL_ADVERTISE_ADDR: "node-5:7400" }
     ports: ["7405:7400"]
   node-6:
     <<: *node
-    environment: { <<: *node-env, CT_NODE_ID: node-6, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7406" }
+    environment: { <<: *node-env, CT_NODE_ID: node-6, CT_AZ: sim-az-c, CT_ADVERTISE_ADDR: "127.0.0.1:7406", CT_WAL_ADVERTISE_ADDR: "node-6:7400" }
     ports: ["7406:7400"]
