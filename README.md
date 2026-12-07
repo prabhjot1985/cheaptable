@@ -19,13 +19,14 @@ crates/
   cheaptable-core/          Entity model, key/value codecs, MergeOperator, xxh3 shard router
   cheaptable-wal/           CTWL frame format, group-commit journal, ring-buffer segments
   cheaptable-storage/       Per-shard SlateDB wrapper, FoyerCache, EpochClaim, idle parking
+  cheaptable-meta/          etcd schema: /cheaptable/v1/ keys, JSON records, fenced CAS txns, leases, watches
   cheaptable-node/          Partition Node daemon (Primary / Backup sink / Non-HA owner)
-  cheaptable-control/       etcd schema, AZ-aware placement, table sagas, failover
+  cheaptable-control/       Leader election, AZ-aware placement, table sagas, drains (+ cheaptable-ctl CLI)
   cheaptable-compactor/     Spot CompactionWorker binary
-tests/integration/          Multi-node cluster tests (M2+); node tests live in crates/cheaptable-node/tests
+tests/integration/          Multi-node cluster tests against etcd; node tests live in crates/cheaptable-node/tests
 tests/chaos/                Fault-injection suite
 Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
-deploy/local/               Local dev stack (3-node etcd + LocalStack S3)
+deploy/local/               Local dev stack (3-node etcd + LocalStack S3; `--profile cluster`: control + 6 nodes)
 deploy/aws/                 AWS: Terraform for a Valkvork cell + Valkvork workload manifests
 ```
 
@@ -48,6 +49,29 @@ AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
 ```
 
 `--object-store-dir <dir>` replaces S3 with a local directory (no Docker needed).
+
+### A local cluster (M2)
+
+```sh
+# etcd + LocalStack + cheaptable-control + 6 nodes in 3 simulated AZs
+docker compose -f deploy/local/docker-compose.yml --profile cluster up -d --build
+
+alias ctl='cargo run -q -p cheaptable-control --bin cheaptable-ctl --'
+ctl list-nodes
+ctl create-table --tenant dev --table events --mode ha --shards 6
+ctl create-table --tenant dev --table cache --mode non-ha
+ctl shard-map --tenant dev --table events
+ctl drain-node node-1            # moves its shards; `undrain-node` returns it to service
+ctl delete-table --tenant dev --table events
+```
+
+Nodes join a cluster with `--etcd-endpoints` (instead of `--shards-config`) and host whatever
+the control plane assigns them. The multi-node integration tests need an etcd:
+
+```sh
+docker compose -f deploy/local/docker-compose.yml up -d etcd-1 etcd-2 etcd-3
+CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integration-tests
+```
 
 ## Deploying to AWS
 
@@ -74,8 +98,13 @@ fencing), `cheaptable-storage` (per-shard SlateDB with its WAL off, WAL-ordered 
 merge operator, lazy TTL, range queries, `FoyerCache`, idle parking, cold S3 recovery), and the
 `cheaptable-node` data plane: the `DataPlane` gRPC service (Insert / Get / Update / Merge /
 Upsert / Delete / Query / EGT) with ETag optimistic concurrency, Non-HA `FSYNC` and `BUFFERED`
-modes, WAL replay on restart, and WAL truncation after S3 flush. Shards come from a static
-config until the control plane lands in M2. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
+modes, WAL replay on restart, and WAL truncation after S3 flush.
+**M2 (Control plane & table lifecycle)** is done: the etcd schema (`cheaptable-meta`), node
+registration with 3 s leases and shard assignment watches, leader-elected `cheaptable-control`
+with AZ-aware placement (HA triplets over 3 AZs with rotated primaries, Non-HA single owners),
+the `CreateTable` saga (`CREATING -> ACTIVE`), Get / List / Update / DeleteTable, ListNodes,
+DrainNode (flush-then-handoff, epoch + 1) and GetShardMap. HA tables are placed as triplets
+but are not replicated until M3. See [docs/spec.md §13](docs/spec.md#13-milestones--build-plan)
 for the milestone plan.
 
 | Milestone | Focus |

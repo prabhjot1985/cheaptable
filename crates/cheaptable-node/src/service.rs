@@ -7,7 +7,7 @@
 //! | entity exists (Insert) | `ALREADY_EXISTS` | `EntityAlreadyExists` |
 //! | entity missing / expired | `NOT_FOUND` | `ResourceNotFound` |
 //! | `If-Match` mismatch | `FAILED_PRECONDITION` | `PreconditionFailed` |
-//! | route epoch ≠ shard epoch, or shard not hosted | `FAILED_PRECONDITION` | `STALE_EPOCH` (+ `x-ct-current-epoch`) |
+//! | route epoch ≠ shard epoch, shard not hosted, or shard closed | `FAILED_PRECONDITION` | `STALE_EPOCH` (+ `x-ct-current-epoch`) |
 //! | PK not in the routed shard | `FAILED_PRECONDITION` | `WRONG_SHARD` |
 //! | bad input | `INVALID_ARGUMENT` | `InvalidInput` |
 //! | shard failed (WAL / storage error) | `UNAVAILABLE` | `ShardUnavailable` |
@@ -65,7 +65,7 @@ impl DataPlaneService {
         {
             return Err(to_status(NodeError::PermissionDenied));
         }
-        Ok(Arc::clone(shard))
+        Ok(shard)
     }
 
     async fn write(
@@ -422,6 +422,12 @@ pub fn to_status(e: NodeError) -> Status {
             with_index(s, index)
         }
         NodeError::StaleEpoch { current } => {
+            let mut s = status(Code::FailedPrecondition, "STALE_EPOCH", msg);
+            s.metadata_mut()
+                .insert("x-ct-current-epoch", MetadataValue::from(current));
+            s
+        }
+        NodeError::ShardClosed { current } => {
             let mut s = status(Code::FailedPrecondition, "STALE_EPOCH", msg);
             s.metadata_mut()
                 .insert("x-ct-current-epoch", MetadataValue::from(current));

@@ -13,12 +13,18 @@ path = "src/lib.rs"
 name = "cheaptable-control"
 path = "src/main.rs"
 
+[[bin]]
+name = "cheaptable-ctl"
+path = "src/bin/ctl.rs"
+
 [dependencies]
 cheaptable-proto.workspace = true
 cheaptable-core.workspace = true
+cheaptable-meta.workspace = true
 etcd-client.workspace = true
 tokio.workspace = true
 tonic.workspace = true
+axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

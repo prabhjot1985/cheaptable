@@ -1,0 +1,25 @@
+[package]
+name = "cheaptable-integration-tests"
+description = "Multi-node cluster tests: in-process controllers and nodes against a real etcd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cheaptable-core.workspace = true
+cheaptable-meta.workspace = true
+cheaptable-node.workspace = true
+cheaptable-control.workspace = true
+cheaptable-proto.workspace = true
+cheaptable-storage.workspace = true
+cheaptable-wal.workspace = true
+etcd-client.workspace = true
+slatedb.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+anyhow.workspace = true
+uuid.workspace = true
+tempfile.workspace = true
+tracing-subscriber.workspace = true

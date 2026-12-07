@@ -91,7 +91,7 @@ async fn intact_wal_restart_loses_nothing() {
     let n = TestNode::start(config(4, "fsync", 0), Arc::clone(&os), options(dir.path()))
         .await
         .unwrap();
-    let replayed: usize = n.node.shards().map(|s| s.recovery.replayed).sum();
+    let replayed: usize = n.node.shards().iter().map(|s| s.recovery.replayed).sum();
     assert_eq!(replayed, 50 + 5 + 2, "every frame came back from the WAL");
     let mut c = n.client().await;
     assert_eq!(count_set(&mut c, &r, "a").await, 50 + 15 - 1);
@@ -111,7 +111,11 @@ async fn intact_wal_restart_loses_nothing() {
         .await
         .unwrap();
     assert_eq!(
-        n.node.shards().map(|s| s.recovery.replayed).sum::<usize>(),
+        n.node
+            .shards()
+            .iter()
+            .map(|s| s.recovery.replayed)
+            .sum::<usize>(),
         0
     );
     let mut c = n.client().await;
@@ -143,7 +147,7 @@ async fn wiped_wal_restart_recovers_from_s3() {
     let n = TestNode::start(config(4, "fsync", 0), Arc::clone(&os), options(dir.path()))
         .await
         .unwrap();
-    let s3: u64 = n.node.shards().map(|s| s.recovery.s3_lsn).sum();
+    let s3: u64 = n.node.shards().iter().map(|s| s.recovery.s3_lsn).sum();
     assert!(s3 >= flushed, "S3 holds at least what was flushed");
     let mut c = n.client().await;
     assert_eq!(
@@ -209,7 +213,7 @@ async fn wal_is_truncated_after_s3_flush() {
     let n = TestNode::start(config(1, "fsync", 0), Arc::clone(&os), opts)
         .await
         .unwrap();
-    let shard = n.node.shards().next().unwrap();
+    let shard = n.node.shards().into_iter().next().unwrap();
     assert!(shard.recovery.s3_lsn >= 90, "{:?}", shard.recovery);
     let mut c = n.client().await;
     assert_eq!(scan_all(&mut c, &r, "p").await.len(), 100);
@@ -256,7 +260,7 @@ async fn idle_shard_parks_and_reopens() {
         .unwrap();
     let mut c = n.client().await;
     write_set(&mut c, &r, "a", 20).await;
-    let shard = Arc::clone(n.node.shards().next().unwrap());
+    let shard = n.node.shards().into_iter().next().unwrap();
     for _ in 0..50 {
         if shard.store().state().await == ShardState::Parked {
             break;
@@ -271,7 +275,7 @@ async fn idle_shard_parks_and_reopens() {
     let n = TestNode::start(config(1, "fsync", 0), Arc::clone(&os), opts)
         .await
         .unwrap();
-    let shard = n.node.shards().next().unwrap();
+    let shard = n.node.shards().into_iter().next().unwrap();
     assert_eq!(shard.recovery.replayed, 0, "{:?}", shard.recovery);
     let mut c = n.client().await;
     assert_eq!(count_set(&mut c, &r, "a").await, 35);

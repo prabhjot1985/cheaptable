@@ -63,7 +63,11 @@ CT_NODE_ID          = "${node.id}"
 CT_LISTEN           = "0.0.0.0:7400"
 CT_WAL_LISTEN       = "0.0.0.0:7401"
 CT_WAL_DIR          = "/nvme/wal"
-CT_CONTROL_ENDPOINT = "{{CONTROL_ENDPOINT}}"
+# Cluster mode: register in etcd, host the shards the control plane assigns.
+CT_ETCD_ENDPOINTS   = "{{ETCD_ENDPOINTS}}"
+# Published in etcd for the proxy and replication peers.
+CT_ADVERTISE_ADDR     = "${node.advertise_ip}:7400"
+CT_WAL_ADVERTISE_ADDR = "${node.advertise_ip}:7401"
 CT_S3_BUCKET        = "{{DATA_BUCKET}}"
 AWS_REGION          = "{{REGION}}"
 RUST_LOG            = "{{RUST_LOG}}"

@@ -12,6 +12,21 @@ need its binary (`CARGO_BIN_EXE_cheaptable-node`):
 * `crash.rs` – real `SIGKILL` of the node binary under concurrent writes and EGTs, with
   intact and wiped NVMe, plus `SIGTERM` graceful shutdown
 
-This directory is for multi-node cluster tests against LocalStack S3 + 3-node etcd
-(`deploy/local/docker-compose.yml`), starting in M2: `CreateTable` placement across 3 AZs,
-`DrainNode` reassignment.
+This crate (`cheaptable-integration-tests`, M2+) runs multi-node clusters in process:
+controllers and nodes from the library crates, one local-directory object store, and a real
+etcd with a fresh key root per test. Set `CT_TEST_ETCD_ENDPOINTS` (CI's Linux job runs an etcd
+service); without it the tests print a notice and pass.
+
+```sh
+docker compose -f deploy/local/docker-compose.yml up -d etcd-1 etcd-2 etcd-3
+CT_TEST_ETCD_ENDPOINTS=http://127.0.0.1:2379 cargo test -p cheaptable-integration-tests
+```
+
+* `cluster.rs` – M2 exit criteria: 6 nodes over 3 AZs, a 6-shard HA table (3 AZs per shard,
+  2 primaries per AZ, 1 primary + 3 copies per node) and a 1-shard Non-HA table, data through
+  the routing table, `DrainNode` of the Non-HA owner (handoff with epoch + 1, no data lost),
+  `DeleteTable` cleanup; graceful and crash node restarts (WAL replay, nothing lost); draining
+  a dead node
+* `admin.rs` – `CreateTable` idempotency / validation / quotas / dedicated pools, List paging,
+  `UpdateTable` propagation to nodes, delete semantics, provisioning timeout (`FAILED` +
+  teardown + GC record), leader failover and follower redirects

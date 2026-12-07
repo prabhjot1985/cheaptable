@@ -14,6 +14,10 @@ pub enum NodeError {
     /// The route names a shard this node does not host at `expected_epoch`.
     #[error("stale route: shard epoch is {current}")]
     StaleEpoch { current: u64 },
+    /// The shard was closed: handed to another node, deleted, or the node is
+    /// shutting down. Clients refresh their route.
+    #[error("shard closed (epoch {current})")]
+    ShardClosed { current: u64 },
     /// The PartitionKey does not hash into the routed shard.
     #[error("PartitionKey does not belong to shard {shard_id}")]
     WrongShard { shard_id: u32 },

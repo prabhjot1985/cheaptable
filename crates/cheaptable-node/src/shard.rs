@@ -17,7 +17,15 @@
 //! In `FSYNC` mode nothing becomes visible to readers before it is durable on NVMe.
 //! A WAL or apply failure leaves a hole in the LSN sequence, so it *fails* the
 //! shard: every later request gets `Unavailable` until the shard is reopened,
-//! which recovers from disk (M1: restart the node).
+//! which recovers from disk (the cluster agent does that; static mode needs a
+//! restart).
+//!
+//! # Closing
+//! Every operation holds the shard's gate for reading; [`Shard::close`] takes it
+//! for writing, so it waits for in-flight writes to be applied, and afterwards
+//! every operation fails with [`NodeError::ShardClosed`]. Nothing can reopen the
+//! parked SlateDB handle of a closed shard, which matters once another node owns
+//! the shard.
 //!
 //! # Recovery
 //! [`Shard::open`] opens SlateDB (its applied position is the last LSN in S3), opens
@@ -43,7 +51,7 @@ use cheaptable_storage::{
     Mutation, Page, Position, ShardState, ShardStore, decode_batch, encode_batch,
 };
 use cheaptable_wal::{Frame, FrameFlags, Wal, WalConfig};
-use tokio::sync::{OwnedMutexGuard, watch};
+use tokio::sync::{OwnedMutexGuard, RwLock, RwLockReadGuard, watch};
 
 use crate::config::WalSync;
 use crate::error::{NodeError, Result};
@@ -98,7 +106,9 @@ pub struct Shard {
     pub range: ShardRange,
     pub epoch: u64,
     pub sync: WalSync,
-    default_ttl_ms: u64,
+    default_ttl_ms: AtomicU64,
+    /// `true` once closed; see the module docs.
+    gate: RwLock<bool>,
     wal: Wal,
     store: ShardStore,
     /// Next LSN to assign; held only while building + queueing a frame.
@@ -162,7 +172,8 @@ impl Shard {
             range: spec.range,
             epoch: spec.epoch,
             sync: spec.sync,
-            default_ttl_ms: spec.default_ttl_ms,
+            default_ttl_ms: AtomicU64::new(spec.default_ttl_ms),
+            gate: RwLock::new(false),
             wal,
             store,
             seq: Mutex::new(Sequencer {
@@ -198,6 +209,35 @@ impl Shard {
 
     pub fn store(&self) -> &ShardStore {
         &self.store
+    }
+
+    /// The table's default TTL changed (UpdateTable); applies to later writes.
+    pub fn set_default_ttl_ms(&self, ms: u64) {
+        self.default_ttl_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn default_ttl_ms(&self) -> u64 {
+        self.default_ttl_ms.load(Ordering::Relaxed)
+    }
+
+    /// Why the shard failed, if it did; it must be reopened to recover.
+    pub fn failure(&self) -> Option<Arc<str>> {
+        self.applied.borrow().failed.clone()
+    }
+
+    pub async fn is_closed(&self) -> bool {
+        *self.gate.read().await
+    }
+
+    /// Holds off [`Self::close`] for the guard's lifetime.
+    async fn enter(&self) -> Result<RwLockReadGuard<'_, bool>> {
+        let g = self.gate.read().await;
+        if *g {
+            return Err(NodeError::ShardClosed {
+                current: self.epoch,
+            });
+        }
+        Ok(g)
     }
 
     fn check_healthy(&self) -> Result<()> {
@@ -250,6 +290,7 @@ impl Shard {
     ///
     /// Not cancel-safe once the frame is queued; callers run it in its own task.
     pub async fn write(self: &Arc<Self>, ops: Vec<WriteOp>, egt: bool) -> Result<Vec<Option<u64>>> {
+        let _open = self.enter().await?;
         self.check_healthy()?;
         let Some(first) = ops.first() else {
             return Err(OpError::Invalid("no operations".into()).into());
@@ -291,7 +332,7 @@ impl Shard {
         for (i, op) in ops.into_iter().enumerate() {
             let cur = self.store.get(&op.pk, &op.rk, now).await?;
             let etag = self.next_etag(cur.as_ref().map(|v| v.etag));
-            let p = plan(op, cur.as_ref(), etag, now, self.default_ttl_ms)
+            let p = plan(op, cur.as_ref(), etag, now, self.default_ttl_ms())
                 .map_err(|e| batch_err(i, e))?;
             muts.push(p.mutation);
             etags.push(p.etag);
@@ -369,6 +410,7 @@ impl Shard {
 
     /// Point read with lazy TTL.
     pub async fn get(&self, pk: &str, rk: &str) -> Result<Option<StoredValue>> {
+        let _open = self.enter().await?;
         self.check_healthy()?;
         Ok(self.store.get(pk, rk, now_ms()).await?)
     }
@@ -381,6 +423,7 @@ impl Shard {
         end: Bound<&str>,
         limit: usize,
     ) -> Result<Page> {
+        let _open = self.enter().await?;
         self.check_healthy()?;
         Ok(self.store.query(pk, start, end, limit, now_ms()).await?)
     }
@@ -388,6 +431,7 @@ impl Shard {
     /// Periodic housekeeping: truncate the WAL up to what is durable in S3, then
     /// park the shard if idle. Returns the WAL truncation point.
     pub async fn maintain(&self) -> Result<u64> {
+        let _open = self.enter().await?;
         // Read the applied LSN *before* the state: if the store is parked now, every
         // apply that finished before this read went into a Db that has since been
         // closed, i.e. flushed to S3.
@@ -407,17 +451,30 @@ impl Shard {
 
     /// Flushes the MemTable to S3 now (tests, graceful shutdown).
     pub async fn flush(&self) -> Result<u64> {
+        let _open = self.enter().await?;
         Ok(self.store.flush().await?.lsn)
     }
 
-    /// Graceful close: flush to S3, truncate the WAL, stop the journal.
+    /// Graceful close: wait for in-flight operations, flush to S3, truncate the
+    /// WAL, stop the journal. Afterwards every operation fails with
+    /// [`NodeError::ShardClosed`]. A second call does nothing.
+    ///
+    /// On error the WAL keeps every frame not known to be in S3: reopening the
+    /// shard from the same WAL directory recovers them.
     pub async fn close(&self) -> Result<()> {
+        let mut closed = self.gate.write().await;
+        if *closed {
+            return Ok(());
+        }
+        *closed = true;
         let applied = self.applied_lsn();
-        self.store.close().await?;
-        if self.applied.borrow().failed.is_none() {
+        let stored = self.store.close().await;
+        if stored.is_ok() && self.applied.borrow().failed.is_none() {
             self.wal.truncate(applied).await?;
         }
-        self.wal.clone().close().await?;
+        let wal = self.wal.clone().close().await;
+        stored?;
+        wal?;
         Ok(())
     }
 }
