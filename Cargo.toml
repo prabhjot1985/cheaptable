@@ -10,6 +10,7 @@ members = [
     "crates/cheaptable-control",
     "crates/cheaptable-compactor",
     "crates/cheaptable-net",
+    "crates/cheaptable-portal",
     "tests/integration",
     "tests/chaos",
 ]
