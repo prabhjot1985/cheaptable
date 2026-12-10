@@ -9,6 +9,7 @@
 #   controller  1        Valkvork controller + agent; runs cheaptable-control
 #   etcd        3        one per AZ; the cluster's metadata (/cheaptable/v1/)
 #   storage     3+       cheaptable-node; WAL + cache on instance-store NVMe
+#                        (on the root volume for types without one)
 #   edge        2+       valkv-apg behind the NLB
 #
 # Nodes boot stock Ubuntu 24.04; user data installs Docker and a pinned,
@@ -64,7 +65,9 @@ locals {
       roles         = "agent"
       # The distroless images run as uid 65532.
       host_volumes = "nvme=/nvme/cheaptable:uid=65532:gid=65532:mode=0750"
-      nvme         = true
+      # Without instance store (e.g. t4g for a dev cell), /nvme is a directory
+      # on the root volume: slower fsyncs, and it survives a stop/start.
+      nvme = data.aws_ec2_instance_type.storage.instance_storage_supported
     }
     edge = {
       count         = var.edge.count
@@ -88,6 +91,10 @@ locals {
       })
     }
   ]...)
+}
+
+data "aws_ec2_instance_type" "storage" {
+  instance_type = var.storage.instance_type
 }
 
 # Fail the plan when an instance type cannot run the image's architecture.

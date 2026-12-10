@@ -33,6 +33,10 @@ grace    = "20s"
 max_parallel     = 1
 min_healthy_time = "10s"
 
+# S3 (shard manifests, read-only) through the node's role.
+[security]
+instance_metadata = true
+
 [env]
 CT_CONTROLLER_ID  = "${node.id}"
 CT_ETCD_ENDPOINTS = "{{ETCD_ENDPOINTS}}"

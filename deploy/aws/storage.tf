@@ -2,7 +2,8 @@
 # Every table's SSTables and manifests: tenants/<tenant_id>/tables/<table_id>/.
 
 resource "aws_s3_bucket" "data" {
-  bucket        = "${local.name}-data-${data.aws_caller_identity.current.account_id}"
+  # The region is in the name: S3 keeps a deleted name from other regions for a while.
+  bucket        = "${local.name}-data-${data.aws_caller_identity.current.account_id}-${var.aws_region}"
   force_destroy = var.data_bucket_force_destroy
 }
 

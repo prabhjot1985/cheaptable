@@ -89,6 +89,24 @@ resource "aws_iam_role_policy" "data_bucket" {
   policy = data.aws_iam_policy_document.data_bucket.json
 }
 
+# cheaptable-control reads shard manifests (GetTenantUsage).
+data "aws_iam_policy_document" "data_bucket_read" {
+  statement {
+    actions   = ["s3:ListBucket", "s3:GetBucketLocation"]
+    resources = [aws_s3_bucket.data.arn]
+  }
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.data.arn}/*"]
+  }
+}
+
+resource "aws_iam_role_policy" "data_bucket_read" {
+  name   = "data-bucket-read"
+  role   = aws_iam_role.node["controller"].name
+  policy = data.aws_iam_policy_document.data_bucket_read.json
+}
+
 resource "aws_iam_instance_profile" "node" {
   for_each = local.groups
   name     = "${local.name}-${each.key}"

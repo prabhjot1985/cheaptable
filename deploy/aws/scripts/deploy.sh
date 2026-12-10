@@ -224,7 +224,9 @@ cmd_ui() {
   echo "==> https://localhost:$LOCAL_PORT/ui"
   echo "    token: aws ssm get-parameter --region $REGION --with-decryption --name $SSM_PREFIX/controller/admin_token"
   echo "    Ctrl-C to stop."
-  wait "$FORWARD_PID" 2>/dev/null || while sleep 3600; do :; done
+  # The forward is disowned, so `wait` would return at once: poll it.
+  while kill -0 "$FORWARD_PID" 2>/dev/null; do sleep 2; done
+  die "the port forward ended"
 }
 
 # Drain the node's workloads, replace its instance (current AMI and user
