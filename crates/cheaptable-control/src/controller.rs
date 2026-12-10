@@ -549,6 +549,7 @@ impl Controller {
                         .quotas
                         .max_cache_bytes
                         .or(self.cfg.default_quotas.max_cache_bytes),
+                    failover_to: None,
                 };
                 (keys.shard(&table_id, r.shard_id), rec)
             })
@@ -858,6 +859,99 @@ impl Controller {
                     remaining_shards: remaining,
                     complete: remaining == 0,
                     errors,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// `ForceFailover`: starts a failover of HA shard `(table_id, shard_id)`
+    /// toward `target` (a backup; empty: the first live one) and waits up to
+    /// `timeout` for the shard to be `ACTIVE` at the new epoch.
+    pub async fn force_failover(
+        &self,
+        table_id: &str,
+        shard_id: u32,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<pb::ForceFailoverResponse> {
+        let key = self.meta.keys().shard(table_id, shard_id);
+        let epoch = {
+            let fence = self.fence()?;
+            let _g = self.lock.lock().await;
+            let st = ClusterState::load(&self.meta).await?;
+            let v = st
+                .shards
+                .get(table_id)
+                .and_then(|m| m.get(&shard_id))
+                .ok_or_else(|| ControlError::ShardNotFound(format!("{table_id}/{shard_id}")))?;
+            let s = &v.value;
+            if !s.ha_mode.is_ha() {
+                return Err(ControlError::Precondition(
+                    "not an HA shard: move it with DrainNode".into(),
+                ));
+            }
+            if s.state != ShardState::Active {
+                return Err(ControlError::Precondition(format!(
+                    "shard is {:?}, not ACTIVE",
+                    s.state
+                )));
+            }
+            let target = if target.is_empty() {
+                s.replicas
+                    .iter()
+                    .find(|r| st.is_alive(r))
+                    .cloned()
+                    .ok_or_else(|| ControlError::Precondition("no backup is up".into()))?
+            } else if s.replicas.iter().any(|r| r == target) {
+                if !st.is_alive(target) {
+                    return Err(ControlError::Precondition(format!("node {target} is down")));
+                }
+                target.to_owned()
+            } else {
+                return Err(ControlError::Invalid(format!(
+                    "node {target} is not a backup of this shard"
+                )));
+            };
+            let mut n = s.clone();
+            n.epoch += 1;
+            n.state = ShardState::Fencing;
+            n.handoff_from = None;
+            n.failover_to = Some(target.clone());
+            let route_key = self
+                .meta
+                .keys()
+                .route(&s.tenant_id, &s.table_name, shard_id);
+            let route = route_for(&n, last_addr(&st, &route_key, &s.primary_node_id));
+            self.commit(
+                &fence,
+                vec![
+                    Unit::default()
+                        .unchanged(v)
+                        .put(&v.key, &n)
+                        .put(&route_key, &route),
+                ],
+            )
+            .await?;
+            tracing::warn!(table = %s.table_name, shard = shard_id, primary = %s.primary_node_id,
+                %target, epoch = n.epoch, "forced failover: fencing the shard's log");
+            n.epoch
+        };
+        self.kick();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let s = self.meta.get::<ShardRecord>(&key).await?;
+            let done = s
+                .as_ref()
+                .is_some_and(|s| s.value.epoch >= epoch && s.value.state == ShardState::Active);
+            if done || Instant::now() >= deadline {
+                return Ok(pb::ForceFailoverResponse {
+                    epoch,
+                    primary_node_id: s
+                        .filter(|_| done)
+                        .map(|s| s.value.primary_node_id)
+                        .unwrap_or_default(),
+                    complete: done,
                 });
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1331,7 +1425,16 @@ impl Controller {
             return false;
         }
         let forced = |n: &str| st.drains.get(n).is_some_and(|d| d.value.force);
-        let rank = |n: &str, tail: (u64, u64)| (tail, n == s.primary_node_id, !st.is_draining(n));
+        // On equal logs: the operator's choice (ForceFailover), else the old
+        // primary, else a node that is not draining.
+        let rank = |n: &str, tail: (u64, u64)| {
+            (
+                tail,
+                s.failover_to.as_deref() == Some(n),
+                n == s.primary_node_id,
+                !st.is_draining(n),
+            )
+        };
         let winner = answers
             .iter()
             // Promotable only if its log is the longest of some majority.
@@ -1355,6 +1458,7 @@ impl Controller {
             .collect();
         n.state = ShardState::Active;
         n.handoff_from = None;
+        n.failover_to = None;
         tracing::info!(table = %s.table_name, shard = s.shard_id, epoch = s.epoch,
             primary = %winner, last_epoch = tail.0, last_lsn = tail.1,
             replicas = ?n.replicas, "failover: promoting");

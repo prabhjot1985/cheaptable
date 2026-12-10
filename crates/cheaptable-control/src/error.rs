@@ -10,7 +10,8 @@ use tonic::{Code, Status};
 /// | :--- | :--- | :--- | :--- |
 /// | bad request | `INVALID_ARGUMENT` | `InvalidInput` | 400 |
 /// | table missing | `NOT_FOUND` | `TableNotFound` | 404 |
-/// | tenant / API key missing | `NOT_FOUND` | `TenantNotFound` / `ApiKeyNotFound` | 404 |
+/// | tenant / API key / node / shard missing | `NOT_FOUND` | `TenantNotFound` / `ApiKeyNotFound` / `NodeNotFound` / `ShardNotFound` | 404 |
+/// | wrong state for the call | `FAILED_PRECONDITION` | `FailedPrecondition` | 409 |
 /// | tenant exists / has tables | `ALREADY_EXISTS` / `FAILED_PRECONDITION` | `TenantAlreadyExists` / `TenantNotEmpty` | 409 |
 /// | table exists | `ALREADY_EXISTS` | `TableAlreadyExists` / `TableConfigMismatch` | 409 |
 /// | table being deleted / busy | `ABORTED` | `TableDeletingInProgress` / `TableBusy` | 409 |
@@ -40,6 +41,10 @@ pub enum ControlError {
     ProvisioningFailed(String),
     #[error("node {0} not found")]
     NodeNotFound(String),
+    #[error("shard {0} not found")]
+    ShardNotFound(String),
+    #[error("{0}")]
+    Precondition(String),
     #[error("tenant {0} not found")]
     TenantNotFound(String),
     #[error("tenant {0} already exists")]
@@ -76,6 +81,10 @@ impl ControlError {
             ControlError::Invalid(_) => status(Code::InvalidArgument, "InvalidInput", msg),
             ControlError::TableNotFound(_) => status(Code::NotFound, "TableNotFound", msg),
             ControlError::NodeNotFound(_) => status(Code::NotFound, "NodeNotFound", msg),
+            ControlError::ShardNotFound(_) => status(Code::NotFound, "ShardNotFound", msg),
+            ControlError::Precondition(_) => {
+                status(Code::FailedPrecondition, "FailedPrecondition", msg)
+            }
             ControlError::TenantNotFound(_) => status(Code::NotFound, "TenantNotFound", msg),
             ControlError::ApiKeyNotFound(_) => status(Code::NotFound, "ApiKeyNotFound", msg),
             ControlError::TenantAlreadyExists(_) => {

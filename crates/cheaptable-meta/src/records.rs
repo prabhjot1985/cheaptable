@@ -365,6 +365,10 @@ pub struct ShardRecord {
     /// The tenant's own block cache size ([`Quotas::max_cache_bytes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_cache_bytes: Option<u64>,
+    /// While `FENCING` after `ForceFailover`: the member the operator asked
+    /// for. It is promoted if its log is as long as any other candidate's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_to: Option<String>,
 }
 
 impl ShardRecord {
@@ -485,6 +489,7 @@ mod tests {
             idle_park_after_seconds: 300,
             max_memtable_bytes: None,
             max_cache_bytes: None,
+            failover_to: None,
         }
     }
 

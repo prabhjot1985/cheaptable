@@ -210,6 +210,26 @@ service ClusterAdmin {
   rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
   rpc UndrainNode(UndrainNodeRequest) returns (UndrainNodeResponse);
   rpc GetShardMap(GetShardMapRequest) returns (GetShardMapResponse);
+  // Fails an HA shard over now (spec §6.3): epoch + 1, every member fenced,
+  // and the longest log promoted, preferring target_node_id (a backup) when its
+  // log is as long. No acknowledged write is lost. Waits up to timeout_sec
+  // for the shard to be ACTIVE again.
+  rpc ForceFailover(ForceFailoverRequest) returns (ForceFailoverResponse);
+}
+
+message ForceFailoverRequest {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  // Empty: any member but the current primary, if its log allows.
+  string target_node_id = 3;
+  // 0: the default (30 s).
+  uint32 timeout_sec = 4;
+}
+message ForceFailoverResponse {
+  uint64 epoch = 1;
+  // Empty unless complete.
+  string primary_node_id = 2;
+  bool complete = 3;
 }
 
 enum NodeState {

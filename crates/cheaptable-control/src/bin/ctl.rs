@@ -261,6 +261,17 @@ enum Cmd {
     UndrainNode {
         node_id: String,
     },
+    /// Fails an HA shard over now (no acknowledged write is lost): the
+    /// longest log becomes primary, `--to` if its log is as long.
+    ForceFailover {
+        table_id: String,
+        shard_id: u32,
+        /// A backup of the shard (default: the first one up).
+        #[arg(long, default_value = "")]
+        to: String,
+        #[arg(long, default_value_t = 30)]
+        timeout: u32,
+    },
     ShardMap {
         #[arg(long)]
         tenant: String,
@@ -664,6 +675,26 @@ async fn main() -> anyhow::Result<()> {
             leader_call!(ep, ClusterAdminClient, |c| c.undrain_node(req.clone()))
                 .map_err(status_err)?;
             println!("undrained");
+        }
+        Cmd::ForceFailover {
+            table_id,
+            shard_id,
+            to,
+            timeout,
+        } => {
+            let req = pb::ForceFailoverRequest {
+                table_id,
+                shard_id,
+                target_node_id: to,
+                timeout_sec: timeout,
+            };
+            let r = leader_call!(ep, ClusterAdminClient, |c| c.force_failover(req.clone()))
+                .map_err(status_err)?
+                .into_inner();
+            println!(
+                "epoch={} primary={} complete={}",
+                r.epoch, r.primary_node_id, r.complete
+            );
         }
         Cmd::ShardMap { tenant: t, table } => {
             let r = ClusterAdminClient::new(channel(ep).await?)

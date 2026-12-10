@@ -360,6 +360,28 @@ impl ClusterAdmin for ControlService {
         Ok(Response::new(pb::UndrainNodeResponse {}))
     }
 
+    async fn force_failover(
+        &self,
+        req: Request<pb::ForceFailoverRequest>,
+    ) -> Result<Response<pb::ForceFailoverResponse>, Status> {
+        let actor = Actor::from_metadata(req.metadata());
+        let r = req.into_inner();
+        let timeout = match r.timeout_sec {
+            0 => Duration::from_secs(30),
+            s => Duration::from_secs(s as u64),
+        };
+        let res = self
+            .c
+            .force_failover(&r.table_id, r.shard_id, &r.target_node_id, timeout)
+            .await;
+        actor.record(
+            "ForceFailover",
+            &format!("shard/{}/{}", r.table_id, r.shard_id),
+            &res,
+        );
+        Ok(Response::new(self.or_status(res).await?))
+    }
+
     async fn get_shard_map(
         &self,
         req: Request<pb::GetShardMapRequest>,
