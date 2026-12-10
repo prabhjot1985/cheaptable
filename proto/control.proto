@@ -87,6 +87,8 @@ service TenantAdmin {
   rpc CreateApiKey(CreateApiKeyRequest) returns (CreateApiKeyResponse);
   rpc RevokeApiKey(RevokeApiKeyRequest) returns (RevokeApiKeyResponse);
   rpc ListApiKeys(ListApiKeysRequest) returns (ListApiKeysResponse);
+  // Tables, shards and stored bytes against the tenant's quotas.
+  rpc GetTenantUsage(GetTenantUsageRequest) returns (TenantUsage);
 }
 
 enum TenantTier {
@@ -123,6 +125,9 @@ message TenantQuotas {
   optional uint64 max_bytes_per_sec = 5;
   optional uint32 max_concurrent_inflight = 6;
   optional uint64 max_memtable_bytes = 7;
+  // Block cache (RAM) the tenant's shards get on a node, of their own: they
+  // neither evict nor are evicted by other tenants. Applies when a shard opens.
+  optional uint64 max_cache_bytes = 8;
 }
 
 // Bearer tokens from the tenant's identity provider; the role_claim names
@@ -198,6 +203,30 @@ message RevokeApiKeyResponse {}
 message ListApiKeysRequest { string tenant_id = 1; }
 message ListApiKeysResponse { repeated ApiKey keys = 1; }
 
+message GetTenantUsageRequest { string tenant_id = 1; }
+message TableUsage {
+  string table_name = 1;
+  string table_id = 2;
+  string status = 3;
+  uint32 shard_count = 4;
+  // Live SSTs in S3 (from each shard's manifest); not the WAL, nor what the
+  // garbage collector has yet to delete. Unset when not measured.
+  optional uint64 stored_bytes = 5;
+  uint32 l0_ssts = 6;
+}
+message TenantUsage {
+  string tenant_id = 1;
+  // In effect: the tenant's own, else the controller's defaults.
+  TenantQuotas quotas = 2;
+  uint32 tables = 3;
+  uint32 shards = 4;
+  // Sum over tables; unset when the controller has no object store
+  // (--s3-bucket / --object-store-dir) or a shard could not be read.
+  optional uint64 stored_bytes = 5;
+  repeated TableUsage table_usage = 6;
+  uint32 api_keys = 7;
+}
+
 // ---- D. Cluster operations (spec §5.2.D; operator only) ----
 service ClusterAdmin {
   rpc ListNodes(ListNodesRequest) returns (ListNodesResponse);
@@ -207,6 +236,26 @@ service ClusterAdmin {
   rpc DrainNode(DrainNodeRequest) returns (DrainNodeResponse);
   rpc UndrainNode(UndrainNodeRequest) returns (UndrainNodeResponse);
   rpc GetShardMap(GetShardMapRequest) returns (GetShardMapResponse);
+  // Fails an HA shard over now (spec §6.3): epoch + 1, every member fenced,
+  // and the longest log promoted, preferring target_node_id (a backup) when its
+  // log is as long. No acknowledged write is lost. Waits up to timeout_sec
+  // for the shard to be ACTIVE again.
+  rpc ForceFailover(ForceFailoverRequest) returns (ForceFailoverResponse);
+}
+
+message ForceFailoverRequest {
+  string table_id = 1;
+  uint32 shard_id = 2;
+  // Empty: any member but the current primary, if its log allows.
+  string target_node_id = 3;
+  // 0: the default (30 s).
+  uint32 timeout_sec = 4;
+}
+message ForceFailoverResponse {
+  uint64 epoch = 1;
+  // Empty unless complete.
+  string primary_node_id = 2;
+  bool complete = 3;
 }
 
 enum NodeState {

@@ -51,8 +51,9 @@ use std::time::{Duration, Instant};
 
 use cheaptable_core::shard::{partition_hash, split_ranges};
 use cheaptable_meta::{
-    DrainRecord, Fence, GcRecord, LeaderRecord, MAX_TXN_OPS, MetaStore, Quotas, ReportState,
-    ShardRecord, ShardState, TableRecord, TableStatus, TenantRecord, Versioned, encode, now_ms,
+    DrainRecord, Fence, GcRecord, JoiningBackup, LeaderRecord, MAX_TXN_OPS, MetaStore, Quotas,
+    ReportState, ShardRecord, ShardState, TableRecord, TableStatus, TenantRecord, Versioned,
+    encode, now_ms,
 };
 use cheaptable_proto::v1 as pb;
 use serde::Serialize;
@@ -93,10 +94,18 @@ pub struct ControllerConfig {
     pub failover_lease_wait: Duration,
     /// Replace a backup whose node has been down this long.
     pub heal_grace: Duration,
+    /// Opt-in: reopen a Non-HA shard from S3 on another node once its
+    /// owner's node has been down this long. Writes the owner had not
+    /// flushed to S3 are lost. `None` (default): wait for the node, or for
+    /// a forced drain.
+    pub non_ha_failover_after: Option<Duration>,
     /// Publish the proxy configuration for `valkv-apg` (etcd mode).
     pub apg: Option<crate::apg::ApgConfig>,
     /// Mutual TLS on the listener and to nodes; plain text when unset.
     pub tls: Option<Arc<cheaptable_net::InternalTls>>,
+    /// The cluster's bucket, for `GetTenantUsage` (shard manifests) and
+    /// backups. Without it those report no stored bytes / are unavailable.
+    pub object_store: Option<Arc<dyn slatedb::object_store::ObjectStore>>,
 }
 
 impl ControllerConfig {
@@ -116,8 +125,10 @@ impl ControllerConfig {
             fence_retry: Duration::from_millis(200),
             failover_lease_wait: Duration::from_millis(600),
             heal_grace: Duration::from_secs(30),
+            non_ha_failover_after: None,
             apg: None,
             tls: None,
+            object_store: None,
         }
     }
 }
@@ -541,6 +552,16 @@ impl Controller {
                     wal_sync: table.wal_sync(),
                     default_ttl_sec: table.default_ttl_sec,
                     idle_park_after_seconds: table.idle_park_after_seconds,
+                    max_memtable_bytes: tenant
+                        .quotas
+                        .max_memtable_bytes
+                        .or(self.cfg.default_quotas.max_memtable_bytes),
+                    max_cache_bytes: tenant
+                        .quotas
+                        .max_cache_bytes
+                        .or(self.cfg.default_quotas.max_cache_bytes),
+                    failover_to: None,
+                    joining: None,
                 };
                 (keys.shard(&table_id, r.shard_id), rec)
             })
@@ -856,6 +877,100 @@ impl Controller {
         }
     }
 
+    /// `ForceFailover`: starts a failover of HA shard `(table_id, shard_id)`
+    /// toward `target` (a backup; empty: the first live one) and waits up to
+    /// `timeout` for the shard to be `ACTIVE` at the new epoch.
+    pub async fn force_failover(
+        &self,
+        table_id: &str,
+        shard_id: u32,
+        target: &str,
+        timeout: Duration,
+    ) -> Result<pb::ForceFailoverResponse> {
+        let key = self.meta.keys().shard(table_id, shard_id);
+        let epoch = {
+            let fence = self.fence()?;
+            let _g = self.lock.lock().await;
+            let st = ClusterState::load(&self.meta).await?;
+            let v = st
+                .shards
+                .get(table_id)
+                .and_then(|m| m.get(&shard_id))
+                .ok_or_else(|| ControlError::ShardNotFound(format!("{table_id}/{shard_id}")))?;
+            let s = &v.value;
+            if !s.ha_mode.is_ha() {
+                return Err(ControlError::Precondition(
+                    "not an HA shard: move it with DrainNode".into(),
+                ));
+            }
+            if s.state != ShardState::Active {
+                return Err(ControlError::Precondition(format!(
+                    "shard is {:?}, not ACTIVE",
+                    s.state
+                )));
+            }
+            let target = if target.is_empty() {
+                s.replicas
+                    .iter()
+                    .find(|r| st.is_alive(r))
+                    .cloned()
+                    .ok_or_else(|| ControlError::Precondition("no backup is up".into()))?
+            } else if s.replicas.iter().any(|r| r == target) {
+                if !st.is_alive(target) {
+                    return Err(ControlError::Precondition(format!("node {target} is down")));
+                }
+                target.to_owned()
+            } else {
+                return Err(ControlError::Invalid(format!(
+                    "node {target} is not a backup of this shard"
+                )));
+            };
+            let mut n = s.clone();
+            n.epoch += 1;
+            n.state = ShardState::Fencing;
+            n.handoff_from = None;
+            n.joining = None;
+            n.failover_to = Some(target.clone());
+            let route_key = self
+                .meta
+                .keys()
+                .route(&s.tenant_id, &s.table_name, shard_id);
+            let route = route_for(&n, last_addr(&st, &route_key, &s.primary_node_id));
+            self.commit(
+                &fence,
+                vec![
+                    Unit::default()
+                        .unchanged(v)
+                        .put(&v.key, &n)
+                        .put(&route_key, &route),
+                ],
+            )
+            .await?;
+            tracing::warn!(table = %s.table_name, shard = shard_id, primary = %s.primary_node_id,
+                %target, epoch = n.epoch, "forced failover: fencing the shard's log");
+            n.epoch
+        };
+        self.kick();
+        let deadline = Instant::now() + timeout;
+        loop {
+            let s = self.meta.get::<ShardRecord>(&key).await?;
+            let done = s
+                .as_ref()
+                .is_some_and(|s| s.value.epoch >= epoch && s.value.state == ShardState::Active);
+            if done || Instant::now() >= deadline {
+                return Ok(pb::ForceFailoverResponse {
+                    epoch,
+                    primary_node_id: s
+                        .filter(|_| done)
+                        .map(|s| s.value.primary_node_id)
+                        .unwrap_or_default(),
+                    complete: done,
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub async fn undrain_node(&self, node_id: &str) -> Result<()> {
         let fence = self.fence()?;
         let _g = self.lock.lock().await;
@@ -1119,16 +1234,34 @@ impl Controller {
                             self.start_failover(st, v, &why, &route_key, plan);
                             continue;
                         }
-                        if self.plan_heal(st, v, &mut placer, plan) {
+                        if v.value.joining.is_some() {
+                            if self.plan_join(st, v, plan) {
+                                continue;
+                            }
+                        } else if self.plan_heal(st, v, &mut placer, plan) {
                             continue;
                         }
                     }
                     _ => {}
                 }
+            } else if v.value.state == ShardState::Active
+                && self.plan_non_ha_failover(st, v, &route_key, &mut placer, plan)
+            {
+                continue;
             }
             let mut s = v.value.clone();
             s.default_ttl_sec = tr.default_ttl_sec;
             s.idle_park_after_seconds = tr.idle_park_after_seconds;
+            s.max_memtable_bytes = st
+                .tenants
+                .get(&tr.tenant_id)
+                .and_then(|t| t.quotas.max_memtable_bytes)
+                .or(self.cfg.default_quotas.max_memtable_bytes);
+            s.max_cache_bytes = st
+                .tenants
+                .get(&tr.tenant_id)
+                .and_then(|t| t.quotas.max_cache_bytes)
+                .or(self.cfg.default_quotas.max_cache_bytes);
             if s.state == ShardState::Creating {
                 s.state = ShardState::Active;
             }
@@ -1244,6 +1377,8 @@ impl Controller {
         s.epoch += 1;
         s.state = ShardState::Fencing;
         s.handoff_from = None;
+        // A joining backup is not fenced; healing adds one again later.
+        s.joining = None;
         tracing::warn!(table = %s.table_name, shard = s.shard_id, primary = %s.primary_node_id,
             epoch = s.epoch, %why, "failover: fencing the shard's log");
         let route = route_for(&s, last_addr(st, route_key, &s.primary_node_id));
@@ -1313,7 +1448,16 @@ impl Controller {
             return false;
         }
         let forced = |n: &str| st.drains.get(n).is_some_and(|d| d.value.force);
-        let rank = |n: &str, tail: (u64, u64)| (tail, n == s.primary_node_id, !st.is_draining(n));
+        // On equal logs: the operator's choice (ForceFailover), else the old
+        // primary, else a node that is not draining.
+        let rank = |n: &str, tail: (u64, u64)| {
+            (
+                tail,
+                s.failover_to.as_deref() == Some(n),
+                n == s.primary_node_id,
+                !st.is_draining(n),
+            )
+        };
         let winner = answers
             .iter()
             // Promotable only if its log is the longest of some majority.
@@ -1337,6 +1481,8 @@ impl Controller {
             .collect();
         n.state = ShardState::Active;
         n.handoff_from = None;
+        n.failover_to = None;
+        n.joining = None;
         tracing::info!(table = %s.table_name, shard = s.shard_id, epoch = s.epoch,
             primary = %winner, last_epoch = tail.0, last_lsn = tail.1,
             replicas = ?n.replicas, "failover: promoting");
@@ -1499,6 +1645,108 @@ impl Controller {
         }
     }
 
+    /// Opt-in Non-HA failover ([`ControllerConfig::non_ha_failover_after`]):
+    /// a shard whose owner's node has been down that long moves to another
+    /// node, as a forced drain would (`MOVING` at epoch + 1; the new owner
+    /// opens from S3 and fences the old one there).
+    fn plan_non_ha_failover<'a>(
+        &'a self,
+        st: &ClusterState,
+        v: &Versioned<ShardRecord>,
+        route_key: &str,
+        placer: &mut Option<Placer<'a>>,
+        plan: &mut Plan,
+    ) -> bool {
+        let Some(after) = self.cfg.non_ha_failover_after else {
+            return false;
+        };
+        let s = &v.value;
+        if st.is_alive(&s.primary_node_id) || plan.touched.contains(&v.key) {
+            return false;
+        }
+        let k = (s.table_id.clone(), s.shard_id, s.primary_node_id.clone());
+        plan.down.insert(k.clone());
+        let since = *self
+            .down_since
+            .lock()
+            .unwrap()
+            .entry(k)
+            .or_insert_with(Instant::now);
+        if since.elapsed() < after {
+            return false;
+        }
+        let placer = placer.get_or_insert_with(|| {
+            Placer::new(
+                st.node_loads(),
+                Isolation::Shared,
+                &self.cfg.policy,
+                HashMap::new(),
+            )
+        });
+        let tier = st
+            .tenants
+            .get(&s.tenant_id)
+            .map(|t| t.tier)
+            .unwrap_or_default();
+        placer.retarget(
+            Isolation::for_tenant(&s.tenant_id, tier),
+            st.table_shares(&s.table_id),
+        );
+        match move_off(st, placer, s, &s.primary_node_id) {
+            Ok(moved) => {
+                tracing::warn!(table = %s.table_name, shard = s.shard_id, from = %s.primary_node_id,
+                    to = %moved.primary_node_id, epoch = moved.epoch,
+                    "Non-HA failover: the owner's node is down; reopening from S3 (unflushed writes are lost)");
+                let route = route_for(&moved, st.grpc_addr(&moved.primary_node_id));
+                plan.push(
+                    Unit::default()
+                        .unchanged(v)
+                        .put(&v.key, &moved)
+                        .put(route_key, &route),
+                );
+                true
+            }
+            Err(why) => {
+                tracing::debug!(table = %s.table_name, shard = s.shard_id, %why,
+                    "Non-HA failover: nowhere to move the shard");
+                false
+            }
+        }
+    }
+
+    /// A backup is joining HA shard `v` (healing, a drained backup): once the
+    /// primary reports it holds everything acknowledged, swap it in for the
+    /// backup it replaces; if its node went down, give up on it (healing
+    /// starts over). Returns whether it planned a change.
+    fn plan_join(&self, st: &ClusterState, v: &Versioned<ShardRecord>, plan: &mut Plan) -> bool {
+        let s = &v.value;
+        let Some(j) = &s.joining else { return false };
+        if plan.touched.contains(&v.key) {
+            return false;
+        }
+        let caught_up = st
+            .report(&s.primary_node_id, &s.table_id, s.shard_id)
+            .is_some_and(|r| r.epoch == s.epoch && r.caught_up.contains(&j.node_id));
+        let draining = st.drains.contains_key(&j.node_id);
+        let mut n = s.clone();
+        n.joining = None;
+        if caught_up && !draining {
+            match n.replicas.iter_mut().find(|r| **r == j.replaces) {
+                Some(r) => *r = j.node_id.clone(),
+                None => n.replicas.push(j.node_id.clone()),
+            }
+            tracing::info!(table = %s.table_name, shard = s.shard_id, new = %j.node_id,
+                old = %j.replaces, "joining backup caught up; swapped in");
+        } else if !st.is_alive(&j.node_id) || draining {
+            tracing::warn!(table = %s.table_name, shard = s.shard_id, node = %j.node_id,
+                "joining backup's node is down or draining; dropping it");
+        } else {
+            return false;
+        }
+        plan.push(Unit::default().unchanged(v).put(&v.key, &n));
+        true
+    }
+
     /// Moves shards off draining nodes. Returns, per node, why shards could not move.
     ///
     /// A graceful drain writes nothing about a primary shard until its node
@@ -1526,6 +1774,10 @@ impl Controller {
                 let s = &v.value;
                 let is_member = s.primary_node_id == *node || s.replicas.contains(node);
                 if !is_member || s.state != ShardState::Active || plan.touched.contains(&v.key) {
+                    continue;
+                }
+                // A backup of the shard is being replaced: wait for that.
+                if s.joining.is_some() && s.primary_node_id != *node {
                     continue;
                 }
                 let Some(t) = st.table_by_id(&s.table_id) else {
@@ -1721,8 +1973,12 @@ fn move_off(
         out.epoch += 1;
         out.state = ShardState::Moving;
         out.handoff_from = Some(node.to_owned());
+        // At the new epoch the log restarts from the new primary; a backup
+        // that was joining is dropped (healing adds one again).
+        out.joining = None;
     } else {
-        // Swap the backup directly; the new one copies the log from the primary.
+        // The new backup joins first (a learner) and replaces this one once
+        // it copied the log from the primary (plan_join).
         let exclude: HashSet<&str> = s.members().collect();
         let avoid: HashSet<String> = s
             .members()
@@ -1735,9 +1991,10 @@ fn move_off(
             .ok_or("no eligible node for a new backup outside the other members' AZs")?;
         placer.remove(node, false);
         placer.add(&backup, false);
-        for r in out.replicas.iter_mut().filter(|r| *r == node) {
-            *r = backup.clone();
-        }
+        out.joining = Some(JoiningBackup {
+            node_id: backup,
+            replaces: node.to_owned(),
+        });
     }
     Ok(out)
 }

@@ -25,8 +25,10 @@ use cheaptable_proto::v1 as pb;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::audit::Actor;
 use crate::error::ControlError;
 use crate::service::ControlService;
+use crate::service::table_resource;
 
 pub fn router(svc: ControlService) -> Router {
     Router::new()
@@ -151,7 +153,13 @@ async fn create(State(svc): State<ControlService>, headers: HeaderMap, b: Bytes)
             tags: b.tags,
             ..Default::default()
         };
-        match svc.controller().create_table(&req).await {
+        let res = svc.controller().create_table(&req).await;
+        Actor::from_headers(&headers).record(
+            "CreateTable",
+            &table_resource(&req.tenant, &req.table_name),
+            &res,
+        );
+        match res {
             Ok(t) => Ok((StatusCode::CREATED, table_json(&t)).into_response()),
             Err(e) => Err(fail(&svc, e).await),
         }
@@ -232,7 +240,13 @@ async fn update(
             tags: b.tags,
             ..Default::default()
         };
-        match svc.controller().update_table(&req).await {
+        let res = svc.controller().update_table(&req).await;
+        Actor::from_headers(&headers).record(
+            "UpdateTable",
+            &table_resource(&req.tenant, &req.table_name),
+            &res,
+        );
+        match res {
             Ok(t) => Ok(table_json(&t)),
             Err(e) => Err(fail(&svc, e).await),
         }
@@ -249,7 +263,13 @@ async fn delete(
     let run = async {
         let t = tenant(&headers)?.unwrap().tenant_id;
         let if_exists = q.get("if_exists").is_some_and(|v| v == "true");
-        match svc.controller().delete_table(&t, &table, if_exists).await {
+        let res = svc.controller().delete_table(&t, &table, if_exists).await;
+        Actor::from_headers(&headers).record(
+            "DeleteTable",
+            &format!("tenant/{t}/table/{table}"),
+            &res,
+        );
+        match res {
             Ok(()) => Ok(StatusCode::NO_CONTENT.into_response()),
             Err(e) => Err(fail(&svc, e).await),
         }

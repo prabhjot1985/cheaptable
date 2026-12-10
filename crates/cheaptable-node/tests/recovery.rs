@@ -214,7 +214,12 @@ async fn wal_is_truncated_after_s3_flush() {
         .await
         .unwrap();
     let shard = n.node.shards().into_iter().next().unwrap();
-    assert!(shard.recovery.s3_lsn >= 90, "{:?}", shard.recovery);
+    // At most the two segments left (~4 KB frames, 64 KB segments) replay.
+    let rec = &shard.recovery;
+    assert!(
+        rec.replayed <= 32 && rec.s3_lsn + rec.replayed as u64 >= 100,
+        "{rec:?}"
+    );
     let mut c = n.client().await;
     assert_eq!(scan_all(&mut c, &r, "p").await.len(), 100);
     n.stop().await;

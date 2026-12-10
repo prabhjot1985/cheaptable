@@ -201,6 +201,10 @@ pub struct Quotas {
     /// node flushes the tenant's largest shard to S3 early.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memtable_bytes: Option<u64>,
+    /// A block cache of this size of the tenant's own on each node, instead
+    /// of the node's shared one (applies when a shard opens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -355,6 +359,28 @@ pub struct ShardRecord {
     pub wal_sync: WalSync,
     pub default_ttl_sec: u64,
     pub idle_park_after_seconds: u64,
+    /// The tenant's per-node MemTable cap ([`Quotas::max_memtable_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memtable_bytes: Option<u64>,
+    /// The tenant's own block cache size ([`Quotas::max_cache_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_bytes: Option<u64>,
+    /// While `FENCING` after `ForceFailover`: the member the operator asked
+    /// for. It is promoted if its log is as long as any other candidate's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failover_to: Option<String>,
+    /// HA: a backup joining to replace `replaces` (healing, a drained
+    /// backup). It copies the log as a learner: not counted for acks, the
+    /// read lease or failovers, until it caught up (reports `READY` at the
+    /// epoch) and the controller swaps it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joining: Option<JoiningBackup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoiningBackup {
+    pub node_id: String,
+    pub replaces: String,
 }
 
 impl ShardRecord {
@@ -366,7 +392,9 @@ impl ShardRecord {
             } else {
                 Role::NonHaOwner
             })
-        } else if self.replicas.iter().any(|r| r == node_id) {
+        } else if self.replicas.iter().any(|r| r == node_id)
+            || self.joining.as_ref().is_some_and(|j| j.node_id == node_id)
+        {
             Some(Role::Backup)
         } else {
             None
@@ -389,6 +417,7 @@ impl ShardRecord {
         std::iter::once(self.primary_node_id.as_str())
             .chain(self.replicas.iter().map(String::as_str))
             .chain(self.handoff_from.as_deref())
+            .chain(self.joining.as_ref().map(|j| j.node_id.as_str()))
     }
 }
 
@@ -418,6 +447,9 @@ pub struct ShardReport {
     pub state: ReportState,
     #[serde(default)]
     pub applied_lsn: u64,
+    /// HA primary: joining backups that hold everything acknowledged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caught_up: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub updated_at_ms: i64,
@@ -435,6 +467,14 @@ pub struct GcRecord {
     /// Why provisioning failed, for a table that never became active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// `compactors/shards/<table_id>/<shard_id>` and `compactors/gc/<table_id>`,
+/// under the compactor's lease: the `cheaptable-compactor` working on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactorClaim {
+    pub compactor_id: String,
+    pub claimed_at_ms: i64,
 }
 
 pub fn now_ms() -> i64 {
@@ -465,6 +505,10 @@ mod tests {
             wal_sync: WalSync::Fsync,
             default_ttl_sec: 0,
             idle_park_after_seconds: 300,
+            max_memtable_bytes: None,
+            max_cache_bytes: None,
+            failover_to: None,
+            joining: None,
         }
     }
 

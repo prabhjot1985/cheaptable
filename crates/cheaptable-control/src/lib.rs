@@ -5,6 +5,7 @@
 //! majority -> promote the longest log -> `ACTIVE`) and replica healing.
 
 pub mod apg;
+pub mod audit;
 pub mod controller;
 pub mod error;
 pub mod leader;

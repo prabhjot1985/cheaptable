@@ -27,7 +27,7 @@
 //!   also the JWT role claim values) and **credentials** (API keys by SHA-256).
 //! * **Plugins**: `key_auth` (`x-api-key`), `jwt_auth` when the tenant has an
 //!   identity provider, `acl` per route, `request_transformer` setting
-//!   `x-ct-tenant: T`, and the tenant's quotas as `rate_limit` (reads:
+//!   `x-ct-tenant: T` and the caller's `x-ct-role` / `x-ct-key-id`, and the tenant's quotas as `rate_limit` (reads:
 //!   `max_rcu`, writes: `max_wcu`), `concurrency_limit` and `bandwidth_limit`,
 //!   each divided by the number of proxies (limits are counted per node).
 //!
@@ -49,6 +49,10 @@ use crate::error::Result;
 pub const SHARD_HEADER: &str = "x-ct-shard";
 pub const EPOCH_HEADER: &str = "x-ct-epoch";
 pub const TENANT_HEADER: &str = "x-ct-tenant";
+/// The caller's role (`readonly`, `readwrite`, `admin`) and API key id, for
+/// the nodes' logs, traces and metrics.
+pub const ROLE_HEADER: &str = "x-ct-role";
+pub const KEY_ID_HEADER: &str = "x-ct-key-id";
 pub const STALE_HEADER: &str = "x-ct-stale-epoch";
 /// gRPC clients name the table and PartitionKey in these metadata entries.
 pub const TABLE_HEADER: &str = "x-ct-table";
@@ -114,13 +118,90 @@ impl ApgConfig {
 }
 
 /// TLS from the proxy to nodes and controllers (spec §8.2: internal mTLS).
-/// The ids name `ca_certificate` / `certificate` resources the operator
-/// stored in the proxy's prefix.
+/// The ids name `ca_certificate` / `certificate` resources in the proxy's
+/// prefix: the operator's own, or the ones the controller publishes from
+/// [`UpstreamMaterial`] ([`UPSTREAM_CA_ID`], [`UPSTREAM_CLIENT_ID`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UpstreamTls {
     pub enabled: bool,
     pub ca_certificate: Option<String>,
     pub client_certificate: Option<String>,
+    /// The name node and controller certificates carry (SNI and hostname
+    /// check), e.g. `cheaptable.internal`; unset: the backend's host.
+    pub server_name: Option<String>,
+    /// Published by the controller when set.
+    pub material: Option<UpstreamMaterial>,
+}
+
+/// Global resources the controller publishes for [`UpstreamMaterial`].
+pub const UPSTREAM_CA_ID: &str = "ct.upstream-ca";
+pub const UPSTREAM_CLIENT_ID: &str = "ct.upstream-client";
+
+/// The proxy's trust and identity toward nodes: the internal CA, and a
+/// client certificate it signed. The key is published sealed with the
+/// proxies' `APG_SECRET_KEY` (AES-256-GCM, apg's `v1:` format, bound to the
+/// resource by its associated data), never in clear.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UpstreamMaterial {
+    pub ca_pem: String,
+    pub cert_pem: String,
+    pub key_pem: String,
+    /// `APG_SECRET_KEY`: 32 bytes.
+    pub secret_key: [u8; 32],
+}
+
+impl std::fmt::Debug for UpstreamMaterial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamMaterial").finish_non_exhaustive()
+    }
+}
+
+impl UpstreamMaterial {
+    /// `APG_SECRET_KEY` as the proxies take it: 32 bytes, base64.
+    pub fn parse_secret_key(b64: &str) -> std::result::Result<[u8; 32], String> {
+        use base64::Engine;
+        let b = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|_| "APG_SECRET_KEY is not valid base64".to_owned())?;
+        b.as_slice().try_into().map_err(|_| {
+            format!(
+                "APG_SECRET_KEY must be 32 bytes, base64-encoded (got {})",
+                b.len()
+            )
+        })
+    }
+}
+
+/// Seals `plaintext` for apg resource `aad` (`certificate:<id>`) under `key`:
+/// `v1:<nonce>:<ciphertext>:<tag>`, each base64. The nonce is synthetic
+/// (HMAC-SHA256 of the associated data and plaintext under the key), so the
+/// same input seals to the same value and the projection stays stable; a
+/// nonce repeats only for an identical message.
+pub fn seal(key: &[u8; 32], plaintext: &[u8], aad: &str) -> String {
+    use base64::Engine;
+    use ring::{aead, hmac};
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let mac_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut ctx = hmac::Context::with_key(&mac_key);
+    ctx.update(b"ct-apg-seal-nonce\0");
+    ctx.update(aad.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(plaintext);
+    let tag = ctx.sign();
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&tag.as_ref()[..12]);
+    let sealing = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, key).expect("a 32-byte key"),
+    );
+    let mut body = plaintext.to_vec();
+    let t = sealing
+        .seal_in_place_separate_tag(
+            aead::Nonce::assume_unique_for_key(nonce),
+            aead::Aad::from(aad.as_bytes()),
+            &mut body,
+        )
+        .expect("AES-256-GCM seals");
+    format!("v1:{}:{}:{}", b64(&nonce), b64(&body), b64(t.as_ref()))
 }
 
 /// What the resources are derived from.
@@ -169,6 +250,24 @@ pub fn desired(cfg: &ApgConfig, inp: &Inputs<'_>) -> BTreeMap<String, Value> {
     for r in &inp.routes {
         by_table.entry(r.table_id.as_str()).or_default().push(r);
     }
+    if let Some(m) = &cfg.upstream.material {
+        out.insert(
+            format!("ca_certificate/{UPSTREAM_CA_ID}"),
+            json!({ "data": { "name": "cheaptable internal CA", "cert_pem": m.ca_pem } }),
+        );
+        out.insert(
+            format!("certificate/{UPSTREAM_CLIENT_ID}"),
+            json!({ "data": {
+                "name": "cheaptable proxy client",
+                "cert_pem": m.cert_pem,
+                "key_ciphertext": seal(
+                    &m.secret_key,
+                    m.key_pem.as_bytes(),
+                    &format!("certificate:{UPSTREAM_CLIENT_ID}"),
+                ),
+            } }),
+        );
+    }
     let mut tenants: Vec<&TenantRecord> = inp.tenants.values().collect();
     tenants.sort_by(|a, b| a.tenant_id.cmp(&b.tenant_id));
     for t in tenants {
@@ -216,13 +315,15 @@ fn tenant_resources(
         );
     }
 
-    // Consumers: one per role; API keys and JWT role claims map onto them.
+    // Consumers: one per role, for JWT role claims, and one per API key in
+    // its role's group. Their labels name the role and key, which the proxy
+    // forwards to the nodes (ROLE_HEADER, KEY_ID_HEADER).
     for role in ApiRole::ALL {
         let g = role.group();
         put(
             "consumer",
             id(g),
-            json!({ "name": g, "custom_id": g, "groups": [g] }),
+            json!({ "name": g, "custom_id": g, "groups": [g], "labels": { "role": g } }),
         );
     }
     put(
@@ -231,9 +332,21 @@ fn tenant_resources(
         json!({ "name": "anonymous", "groups": ["anonymous"] }),
     );
     for k in inp.api_keys.iter().filter(|k| k.tenant_id == *tid) {
+        let g = k.role.group();
+        let consumer = id(&format!("key.{}", k.key_id));
+        put(
+            "consumer",
+            consumer.clone(),
+            json!({
+                "name": format!("key.{}", k.key_id),
+                "custom_id": k.key_id,
+                "groups": [g],
+                "labels": { "role": g, "key_id": k.key_id },
+            }),
+        );
         let mut c = json!({
             "type": "key",
-            "consumer_id": id(k.role.group()),
+            "consumer_id": consumer,
             "key_hash": k.key_sha256,
         });
         if let Some(ms) = k.expires_at_ms {
@@ -469,7 +582,16 @@ fn tenant_resources(
         "plugin",
         id("tenant-header"),
         json!({ "type": "request_transformer", "scope": "workspace", "config": {
-            "headers": { "set": { TENANT_HEADER: tid } },
+            "headers": { "set": {
+                // apg 0.1.6 forwards a path-only URI: an HTTP/2 client's host
+                // was in :authority alone, so without a Host header the HTTP/2
+                // upstream request has no authority and fails (502). Fixed by
+                // VALKV-LABS/valkv-apg#20; drop this once a release has it.
+                "host": cfg.tenant_host(tid),
+                TENANT_HEADER: tid,
+                ROLE_HEADER: "{{ consumer.labels.role }}",
+                KEY_ID_HEADER: "{{ consumer.labels.key_id }}",
+            } },
         } }),
     );
     if let Some(n) = q.max_concurrent_inflight {
@@ -523,11 +645,23 @@ fn upstream_tls(u: &UpstreamTls) -> Value {
         return json!({});
     }
     let mut tls = json!({ "verify": true });
-    if let Some(ca) = &u.ca_certificate {
+    let published = u.material.is_some();
+    let ca = u
+        .ca_certificate
+        .clone()
+        .or(published.then(|| UPSTREAM_CA_ID.to_owned()));
+    let client = u
+        .client_certificate
+        .clone()
+        .or(published.then(|| UPSTREAM_CLIENT_ID.to_owned()));
+    if let Some(ca) = ca {
         tls["ca_certificates"] = json!([ca]);
     }
-    if let Some(c) = &u.client_certificate {
+    if let Some(c) = client {
         tls["client_certificate"] = json!(c);
+    }
+    if let Some(n) = &u.server_name {
+        tls["sni"] = json!(n);
     }
     tls
 }
@@ -772,7 +906,16 @@ mod tests {
         assert!(!want.contains_key("shard_map/ct.acme.map.tid2"));
 
         let cred = &want["credential/ct.acme.key.k1"]["data"];
-        assert_eq!(cred["consumer_id"], "ct.acme.readwrite");
+        assert_eq!(cred["consumer_id"], "ct.acme.key.k1");
+        let consumer = &want["consumer/ct.acme.key.k1"]["data"];
+        assert_eq!(consumer["groups"], json!(["readwrite"]));
+        assert_eq!(
+            consumer["labels"],
+            json!({ "role": "readwrite", "key_id": "k1" })
+        );
+        let headers = &want["plugin/ct.acme.tenant-header"]["data"]["config"]["headers"]["set"];
+        assert_eq!(headers[ROLE_HEADER], "{{ consumer.labels.role }}");
+        assert_eq!(headers[KEY_ID_HEADER], "{{ consumer.labels.key_id }}");
         assert_eq!(cred["expires_at"], "2026-01-01T00:00:00Z");
 
         let rest = &want["service/ct.acme.rest"]["data"];
@@ -894,5 +1037,96 @@ mod tests {
         assert!(owned("setting/workspace_base_domains"));
         assert!(!owned("setting/other"));
         assert!(!owned("route/mine"));
+    }
+
+    /// Opens a `v1:` value as apg's SecretBox does.
+    fn open(key: &[u8; 32], sealed: &str, aad: &str) -> Option<Vec<u8>> {
+        use base64::Engine;
+        use ring::aead;
+        let d = |s: &str| base64::engine::general_purpose::STANDARD.decode(s).ok();
+        let parts: Vec<&str> = sealed.split(':').collect();
+        let [v, n, b, t] = parts.as_slice() else {
+            return None;
+        };
+        assert_eq!(*v, "v1");
+        let (n, mut body, t) = (d(n)?, d(b)?, d(t)?);
+        assert_eq!((n.len(), t.len()), (12, 16));
+        body.extend_from_slice(&t);
+        let k = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, key).ok()?);
+        let nonce = aead::Nonce::try_assume_unique_for_key(&n).ok()?;
+        k.open_in_place(nonce, aead::Aad::from(aad.as_bytes()), &mut body)
+            .ok()
+            .map(|p| p.to_vec())
+    }
+
+    #[test]
+    fn sealed_keys_open_only_for_their_resource() {
+        let key = [7u8; 32];
+        let s = seal(&key, b"-----BEGIN PRIVATE KEY-----", "certificate:c1");
+        assert_eq!(
+            open(&key, &s, "certificate:c1").as_deref(),
+            Some(&b"-----BEGIN PRIVATE KEY-----"[..])
+        );
+        assert_eq!(open(&key, &s, "certificate:c2"), None);
+        assert_eq!(open(&[8u8; 32], &s, "certificate:c1"), None);
+        // Stable, so the projection does not rewrite it every pass...
+        assert_eq!(
+            s,
+            seal(&key, b"-----BEGIN PRIVATE KEY-----", "certificate:c1")
+        );
+        // ...and a different message gets a different nonce.
+        let other = seal(&key, b"another key", "certificate:c1");
+        assert_ne!(s.split(':').nth(1), other.split(':').nth(1));
+        assert!(UpstreamMaterial::parse_secret_key("c2hvcnQ=").is_err());
+    }
+
+    #[test]
+    fn upstream_material_is_published_sealed() {
+        let mut cfg = ApgConfig::new("/apg/", "ct.example.com");
+        cfg.upstream = UpstreamTls {
+            enabled: true,
+            server_name: Some("cheaptable.internal".into()),
+            material: Some(UpstreamMaterial {
+                ca_pem: "CA".into(),
+                cert_pem: "CERT".into(),
+                key_pem: "SECRET KEY".into(),
+                secret_key: [1u8; 32],
+            }),
+            ..Default::default()
+        };
+        let tenants = HashMap::from([(
+            "t1".to_owned(),
+            TenantRecord {
+                tenant_id: "t1".into(),
+                ..Default::default()
+            },
+        )]);
+        let inp = Inputs {
+            tenants: &tenants,
+            api_keys: &[],
+            tables: &[],
+            routes: vec![],
+            admin: Some("10.0.0.1:7300"),
+        };
+        let want = desired(&cfg, &inp);
+        assert_eq!(
+            want["ca_certificate/ct.upstream-ca"]["data"]["cert_pem"],
+            "CA"
+        );
+        let c = &want["certificate/ct.upstream-client"]["data"];
+        assert_eq!(c["cert_pem"], "CERT");
+        assert!(c.get("key_pem").is_none());
+        let sealed = c["key_ciphertext"].as_str().unwrap();
+        assert!(!sealed.contains("SECRET"));
+        assert_eq!(
+            open(&[1u8; 32], sealed, "certificate:ct.upstream-client").as_deref(),
+            Some(&b"SECRET KEY"[..])
+        );
+        let svc = &want["service/ct.t1.admin"]["data"];
+        assert_eq!(svc["scheme"], "https");
+        assert_eq!(svc["tls"]["ca_certificates"], json!(["ct.upstream-ca"]));
+        assert_eq!(svc["tls"]["client_certificate"], "ct.upstream-client");
+        assert_eq!(svc["tls"]["sni"], "cheaptable.internal");
+        assert!(want.keys().all(|k| owned(k)));
     }
 }

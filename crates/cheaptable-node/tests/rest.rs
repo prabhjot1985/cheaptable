@@ -341,6 +341,8 @@ async fn a_request_waits_for_a_shard_being_opened() {
             default_ttl_ms: 0,
             idle_park_after: None,
             replicas: None,
+            learners: vec![],
+            cache_bytes: None,
         })
         .await
         .unwrap();

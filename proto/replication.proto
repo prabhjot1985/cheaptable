@@ -46,6 +46,8 @@ message ReplicateFrame {
   uint64 epoch = 3;
   uint64 lsn = 4;
   bytes frame = 5; // raw CTWL frame bytes incl. header + CRCs
+  // W3C trace context of the write that produced the frame (empty: none).
+  string traceparent = 6;
 }
 
 message ReplicateRequest {

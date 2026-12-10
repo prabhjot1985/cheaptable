@@ -131,6 +131,10 @@ pub struct Cluster {
     pub tls: Option<Arc<InternalTls>>,
     /// The tenant the next started node is dedicated to (`DEDICATED` pool).
     pub dedicate_next: Option<String>,
+    /// Shard storage settings for nodes started from now on.
+    pub store_config: ShardStoreConfig,
+    /// `NodeOptions::max_inflight` for nodes started from now on.
+    pub node_max_inflight: Option<usize>,
 }
 
 impl Cluster {
@@ -151,6 +155,11 @@ impl Cluster {
             nodes: BTreeMap::new(),
             tls: None,
             dedicate_next: None,
+            store_config: ShardStoreConfig {
+                manifest_poll_interval: Duration::from_millis(100),
+                ..ShardStoreConfig::default()
+            },
+            node_max_inflight: None,
             controller_config: Box::new(|id, endpoint| {
                 let mut c = ControllerConfig::new(id, endpoint);
                 c.create_timeout = Duration::from_secs(10);
@@ -172,6 +181,9 @@ impl Cluster {
             &cheaptable_net::url(&addr.to_string(), self.tls.as_deref()),
         );
         cfg.tls = self.tls.clone();
+        if cfg.object_store.is_none() {
+            cfg.object_store = Some(Arc::clone(&self.os));
+        }
         let handle = ControllerHandle::spawn(Controller::new(meta, cfg));
         let (tx, rx) = oneshot::channel();
         let c = Arc::clone(&handle.controller);
@@ -287,15 +299,16 @@ impl Cluster {
                 sync_delay: sync_delay.clone(),
                 ..WalConfig::default()
             },
-            store_config: ShardStoreConfig {
-                manifest_poll_interval: Duration::from_millis(100),
-                ..ShardStoreConfig::default()
-            },
+            store_config: self.store_config.clone(),
             maintenance_interval: Duration::from_millis(200),
             // A write that cannot reach a backup fails fast.
             write_timeout: Duration::from_secs(3),
             tls: self.tls.clone(),
             ..NodeOptions::new(&wal_root)
+        };
+        let opts = NodeOptions {
+            max_inflight: self.node_max_inflight.unwrap_or(opts.max_inflight),
+            ..opts
         };
         let node = Node::new(Arc::clone(&self.os), None, opts);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -684,6 +697,50 @@ impl<'a> Router<'a> {
         match r {
             Ok(r) => Ok(r.into_inner().entity.as_ref().and_then(int_prop)),
             Err(s) if s.code() == Code::NotFound => Ok(None),
+            Err(s) => Err(s),
+        }
+    }
+
+    /// Upserts an entity with one string property `s`.
+    pub async fn upsert_props(&self, pk: &str, rk: &str, s: &str) -> Result<(), tonic::Status> {
+        self.call(pk, |mut c, route| async move {
+            let mut e = entity(pk, rk, 0);
+            e.properties.insert(
+                "s".into(),
+                pb::PropertyValue {
+                    value: Some(pb::property_value::Value::StringValue(s.to_owned())),
+                },
+            );
+            c.upsert(pb::WriteEntityRequest {
+                tenant: tenant(&self.tenant),
+                route: Some(route),
+                entity: Some(e),
+                if_match: None,
+                upsert_mode: 0,
+            })
+            .await
+            .map(|_| ())
+        })
+        .await
+    }
+
+    /// Whether the entity exists.
+    pub async fn get_raw(&self, pk: &str, rk: &str) -> Result<bool, tonic::Status> {
+        let r = self
+            .call(pk, |mut c, route| async move {
+                c.get_entity(pb::GetEntityRequest {
+                    tenant: tenant(&self.tenant),
+                    route: Some(route),
+                    partition_key: pk.into(),
+                    row_key: rk.into(),
+                    select: vec![],
+                })
+                .await
+            })
+            .await;
+        match r {
+            Ok(r) => Ok(r.into_inner().entity.is_some()),
+            Err(s) if s.code() == Code::NotFound => Ok(false),
             Err(s) => Err(s),
         }
     }

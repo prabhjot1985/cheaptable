@@ -11,6 +11,7 @@ members = [
     "crates/cheaptable-compactor",
     "crates/cheaptable-net",
     "crates/cheaptable-portal",
+    "crates/cheaptable-obs",
     "tests/integration",
     "tests/chaos",
 ]
@@ -32,9 +33,12 @@ cheaptable-meta = { path = "crates/cheaptable-meta" }
 cheaptable-node = { path = "crates/cheaptable-node" }
 cheaptable-control = { path = "crates/cheaptable-control" }
 cheaptable-net = { path = "crates/cheaptable-net" }
+cheaptable-obs = { path = "crates/cheaptable-obs" }
+cheaptable-compactor = { path = "crates/cheaptable-compactor" }
 
 # Storage engine — pinned per spec §11 (rolling single-minor upgrades only)
-slatedb = { version = "=0.18.1", features = ["wal_disable"] }
+slatedb = { version = "=0.18.1", features = ["wal_disable", "compaction_filters"] }
+slatedb-common = "=0.18.1"
 foyer = "0.22"
 fjall = "3"
 
@@ -53,6 +57,8 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 rustls-pki-types = "1"
 futures = "0.3"
+async-trait = "0.1"
+tokio-util = "0.7"
 tokio-stream = "0.1"
 
 # Codecs / hashing / integrity
@@ -76,6 +82,12 @@ anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+prometheus = { version = "0.14", default-features = false }
+opentelemetry = "0.31"
+opentelemetry_sdk = { version = "0.31", features = ["rt-tokio"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["grpc-tonic", "trace"] }
+tracing-opentelemetry = "0.32"
+http = "1"
 
 # Dev
 proptest = "1"

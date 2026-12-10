@@ -418,3 +418,60 @@ async fn drain_moves_shards_off_a_dead_node() {
     drop(r);
     c.shutdown().await;
 }
+
+/// Opt-in Non-HA failover: once the owner's node has been down for
+/// `non_ha_failover_after`, its shards reopen from S3 elsewhere by themselves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_ha_shards_reopen_elsewhere_when_opted_in() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    c.controller_config = Box::new(|id, endpoint| {
+        let mut cfg = cheaptable_control::ControllerConfig::new(id, endpoint);
+        cfg.reconcile_interval = Duration::from_millis(250);
+        cfg.election_ttl = Duration::from_secs(2);
+        cfg.non_ha_failover_after = Some(Duration::from_secs(1));
+        cfg
+    });
+    c.start_controller("ctl-1").await;
+    c.start_nodes(&AZS, 1).await;
+    let t = c
+        .admin()
+        .await
+        .create_table(create_req("t1", "kv", DurabilityMode::NonHaSingleNode, 2))
+        .await
+        .unwrap()
+        .into_inner();
+    let r = Router::new(&c, "t1", "kv");
+    write_rows(&r, 30, 0).await;
+    for n in c.nodes.values() {
+        for s in n.node.shards() {
+            s.flush().await.unwrap();
+        }
+    }
+    drop(r);
+    let before = c.shards(&t.table_id).await;
+    let victim = before[0].primary_node_id.clone();
+    c.crash_node(&victim).await;
+
+    wait_until(
+        "shards moved off the dead node",
+        Duration::from_secs(30),
+        || async {
+            c.shards(&t.table_id)
+                .await
+                .iter()
+                .all(|s| s.state == ShardState::Active && !s.members().any(|m| m == victim))
+        },
+    )
+    .await;
+    for (b, a) in before.iter().zip(c.shards(&t.table_id).await.iter()) {
+        if b.primary_node_id == victim {
+            assert_eq!(a.epoch, b.epoch + 1, "{a:?}");
+        }
+    }
+    let r = Router::new(&c, "t1", "kv");
+    check_rows(&r, 30, 0).await;
+    r.upsert("after", "row", 1).await.unwrap();
+    drop(r);
+    c.shutdown().await;
+}

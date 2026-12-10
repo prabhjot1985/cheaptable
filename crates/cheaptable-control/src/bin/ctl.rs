@@ -79,9 +79,12 @@ struct QuotaArgs {
     max_bytes_per_sec: Option<u64>,
     #[arg(long)]
     max_concurrent_inflight: Option<u32>,
-    /// Unflushed bytes per node for the tenant (recorded; enforced by nodes later).
+    /// Unflushed bytes per node for the tenant; past it the node flushes early.
     #[arg(long)]
     max_memtable_bytes: Option<u64>,
+    /// A block cache of this size of the tenant's own on each node.
+    #[arg(long)]
+    max_cache_bytes: Option<u64>,
 }
 
 impl QuotaArgs {
@@ -94,6 +97,7 @@ impl QuotaArgs {
             max_bytes_per_sec: self.max_bytes_per_sec,
             max_concurrent_inflight: self.max_concurrent_inflight,
             max_memtable_bytes: self.max_memtable_bytes,
+            max_cache_bytes: self.max_cache_bytes,
         }
     }
 
@@ -105,6 +109,7 @@ impl QuotaArgs {
             || self.max_bytes_per_sec.is_some()
             || self.max_concurrent_inflight.is_some()
             || self.max_memtable_bytes.is_some()
+            || self.max_cache_bytes.is_some()
     }
 }
 
@@ -187,6 +192,10 @@ enum Cmd {
     ListApiKeys {
         tenant_id: String,
     },
+    /// Tables, shards and bytes stored in S3, against the quotas.
+    TenantUsage {
+        tenant_id: String,
+    },
     CreateTable {
         #[arg(long)]
         tenant: String,
@@ -255,6 +264,17 @@ enum Cmd {
     },
     UndrainNode {
         node_id: String,
+    },
+    /// Fails an HA shard over now (no acknowledged write is lost): the
+    /// longest log becomes primary, `--to` if its log is as long.
+    ForceFailover {
+        table_id: String,
+        shard_id: u32,
+        /// A backup of the shard (default: the first one up).
+        #[arg(long, default_value = "")]
+        to: String,
+        #[arg(long, default_value_t = 30)]
+        timeout: u32,
     },
     ShardMap {
         #[arg(long)]
@@ -325,7 +345,7 @@ fn print_tenant(t: &pb::Tenant) {
     let q = t.quotas.unwrap_or_default();
     let lim = |name: &str, v: Option<u64>| v.map(|v| format!(" {name}={v}")).unwrap_or_default();
     println!(
-        "{}  {:?}  {:?}  host={}{}{}{}{}{}{}{}{}",
+        "{}  {:?}  {:?}  host={}{}{}{}{}{}{}{}{}{}",
         t.tenant_id,
         t.tier(),
         t.status(),
@@ -344,6 +364,7 @@ fn print_tenant(t: &pb::Tenant) {
             q.max_concurrent_inflight.map(u64::from)
         ),
         lim("max_memtable_bytes", q.max_memtable_bytes),
+        lim("max_cache_bytes", q.max_cache_bytes),
         t.jwt
             .as_ref()
             .map(|j| format!(" jwt_issuer={}", j.issuer))
@@ -507,6 +528,36 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        Cmd::TenantUsage { tenant_id } => {
+            let u = TenantAdminClient::new(channel(ep).await?)
+                .get_tenant_usage(pb::GetTenantUsageRequest { tenant_id })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            let q = u.quotas.unwrap_or_default();
+            let limit = |v: Option<u32>| v.map_or("-".to_owned(), |v| v.to_string());
+            let bytes = |v: Option<u64>| v.map_or("?".to_owned(), |v| v.to_string());
+            println!(
+                "{}  tables={}/{}  shards={}/{}  stored_bytes={}  api_keys={}",
+                u.tenant_id,
+                u.tables,
+                limit(q.max_tables),
+                u.shards,
+                limit(q.max_shards),
+                bytes(u.stored_bytes),
+                u.api_keys
+            );
+            for t in u.table_usage {
+                println!(
+                    "  {:<24} {:<10} shards={:<3} stored_bytes={} l0_ssts={}",
+                    t.table_name,
+                    t.status,
+                    t.shard_count,
+                    bytes(t.stored_bytes),
+                    t.l0_ssts
+                );
+            }
+        }
         Cmd::CreateTable {
             tenant: t,
             table,
@@ -658,6 +709,26 @@ async fn main() -> anyhow::Result<()> {
             leader_call!(ep, ClusterAdminClient, |c| c.undrain_node(req.clone()))
                 .map_err(status_err)?;
             println!("undrained");
+        }
+        Cmd::ForceFailover {
+            table_id,
+            shard_id,
+            to,
+            timeout,
+        } => {
+            let req = pb::ForceFailoverRequest {
+                table_id,
+                shard_id,
+                target_node_id: to,
+                timeout_sec: timeout,
+            };
+            let r = leader_call!(ep, ClusterAdminClient, |c| c.force_failover(req.clone()))
+                .map_err(status_err)?
+                .into_inner();
+            println!(
+                "epoch={} primary={} complete={}",
+                r.epoch, r.primary_node_id, r.complete
+            );
         }
         Cmd::ShardMap { tenant: t, table } => {
             let r = ClusterAdminClient::new(channel(ep).await?)

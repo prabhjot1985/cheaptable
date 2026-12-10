@@ -16,7 +16,7 @@
 //! Enforced lazily on reads: expired entities are filtered out. SlateDB's own TTL is
 //! deliberately *not* used: a later merge operand may extend an entity's
 //! `expires_at`, so SlateDB dropping the base on its own clock would change merge
-//! results. Physical purge belongs to a compaction filter (M5).
+//! results. Compaction purges expired entities physically ([`crate::compaction`]).
 //!
 //! # Parking
 //! An idle shard's `Db` is closed (flushing its MemTable to S3) by
@@ -47,11 +47,13 @@ use slatedb::config::{DurabilityLevel, ReadOptions, Settings, WriteOptions};
 use slatedb::db_cache::DbCache;
 use slatedb::object_store::path::Path as ObjectPath;
 use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
-use slatedb::{Db, WriteBatch};
+use slatedb::{CompactorBuilder, Db, WriteBatch};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::cache_id;
+use crate::compaction::TtlPurge;
 use crate::merge::CheapTableMergeOperator;
 use crate::{Result, StorageError};
 
@@ -131,9 +133,11 @@ pub struct ShardStoreConfig {
     pub manifest_poll_interval: Duration,
     /// Unflushed bytes before SlateDB applies write backpressure.
     pub max_unflushed_bytes: usize,
-    /// Run SlateDB's compactor in-process. M1 has no remote `CompactionWorker`
-    /// yet (M5), so this defaults to `true`.
+    /// Run SlateDB's compactor and garbage collector in-process (the default).
+    /// `false` leaves both to a `cheaptable-compactor` (FR-3.5).
     pub embedded_compaction: bool,
+    /// TTL purge during embedded compaction.
+    pub ttl_purge: TtlPurge,
 }
 
 impl Default for ShardStoreConfig {
@@ -145,6 +149,7 @@ impl Default for ShardStoreConfig {
             manifest_poll_interval: Duration::from_secs(1),
             max_unflushed_bytes: 256 * 1024 * 1024,
             embedded_compaction: true,
+            ttl_purge: TtlPurge::default(),
         }
     }
 }
@@ -164,7 +169,14 @@ struct Open {
     /// Last applied position; the lock also serialises applies into LSN order.
     applied: Mutex<Position>,
     flusher: JoinHandle<()>,
+    /// Stops the age flusher between flushes: aborting it mid-`flush()` can
+    /// leave SlateDB's own close flush waiting forever.
+    stop_flusher: CancellationToken,
 }
+
+/// How long closing SlateDB may take before the close fails (and the caller
+/// retries or reports it) instead of hanging the shard's release.
+const DB_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle to one shard's embedded SlateDB instance.
 pub struct ShardStore {
@@ -182,6 +194,8 @@ pub struct ShardStore {
     last_access_ms: AtomicU64,
     /// Clock ms of the oldest write not yet flushed by the age flusher; 0 = clean.
     dirty_since_ms: Arc<AtomicU64>,
+    /// Approximate bytes applied since the last flush (per-tenant MemTable caps).
+    unflushed_bytes: Arc<AtomicU64>,
 }
 
 impl ShardStore {
@@ -204,6 +218,7 @@ impl ShardStore {
             clock: Instant::now(),
             last_access_ms: AtomicU64::new(0),
             dirty_since_ms: Arc::new(AtomicU64::new(0)),
+            unflushed_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -315,6 +330,11 @@ impl ShardStore {
         &self.config
     }
 
+    /// Approximate bytes written since the last flush to S3 (the MemTable).
+    pub fn unflushed_bytes(&self) -> u64 {
+        self.unflushed_bytes.load(Ordering::Relaxed)
+    }
+
     /// Fenced by a writer that holds no higher claim (see the module docs).
     pub fn is_superseded(&self) -> bool {
         self.superseded.load(Ordering::Acquire)
@@ -360,18 +380,27 @@ impl ShardStore {
             });
         }
         let mut batch = WriteBatch::new();
+        let mut bytes = 0usize;
         for m in mutations {
             match m {
                 Mutation::Put { pk, rk, value } => {
-                    batch.put(encode_key(pk, rk)?, encode_value(value)?);
+                    let (k, v) = (encode_key(pk, rk)?, encode_value(value)?);
+                    bytes += k.len() + v.len();
+                    batch.put(k, v);
                 }
                 Mutation::Merge { pk, rk, operand } => {
-                    batch.merge(
+                    let (k, v) = (
                         encode_key(pk, rk)?,
                         encode_ops(std::slice::from_ref(operand))?,
                     );
+                    bytes += k.len() + v.len();
+                    batch.merge(k, v);
                 }
-                Mutation::Delete { pk, rk } => batch.delete(encode_key(pk, rk)?),
+                Mutation::Delete { pk, rk } => {
+                    let k = encode_key(pk, rk)?;
+                    bytes += k.len();
+                    batch.delete(k);
+                }
             }
         }
         batch.put(APPLIED_POSITION_KEY, pos.encode());
@@ -381,6 +410,8 @@ impl ShardStore {
             .await;
         self.check(r).await?;
         *applied = pos;
+        self.unflushed_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         let _ = self.dirty_since_ms.compare_exchange(
             0,
             self.now_ms().max(1),
@@ -482,6 +513,7 @@ impl ShardStore {
         let open = self.open_guard().await?;
         let pos = *open.applied.lock().await;
         self.dirty_since_ms.store(0, Ordering::Release);
+        self.unflushed_bytes.store(0, Ordering::Relaxed);
         self.check(open.db.flush().await).await?;
         Ok(pos)
     }
@@ -492,11 +524,19 @@ impl ShardStore {
         let Some(open) = g.take() else {
             return Ok(());
         };
-        open.flusher.abort();
+        // Let an in-flight age flush finish, then stop the task.
+        open.stop_flusher.cancel();
+        let _ = open.flusher.await;
         self.dirty_since_ms.store(0, Ordering::Release);
+        self.unflushed_bytes.store(0, Ordering::Relaxed);
         tracing::debug!(prefix = %self.prefix, "parking shard");
-        let r = open.db.close().await;
-        self.check(r).await
+        match tokio::time::timeout(DB_CLOSE_TIMEOUT, open.db.close()).await {
+            Ok(r) => self.check(r).await,
+            Err(_) => {
+                tracing::error!(prefix = %self.prefix, "closing SlateDB timed out");
+                Err(StorageError::CloseTimeout)
+            }
+        }
     }
 
     /// Parks the shard if it has been idle for `idle_park_after`. Returns whether it
@@ -600,13 +640,25 @@ impl ShardStore {
             max_unflushed_bytes: self.config.max_unflushed_bytes,
             ..Settings::default()
         };
+        // The compactor comes from the builder below (with the TTL purge
+        // filter), or from a remote compactor.
+        let compactor_options = settings.compactor_options.take();
         if !self.config.embedded_compaction {
-            settings.compactor_options = None;
+            settings.garbage_collector_options = None;
         }
         let path = self.prefix.trim_end_matches('/').to_owned();
-        let mut b = Db::builder(path, Arc::clone(&self.object_store))
+        // Object-store calls by API, cache hits and misses, compaction:
+        // into the process's Prometheus registry.
+        let mut b = Db::builder(path.clone(), Arc::clone(&self.object_store))
             .with_settings(settings)
-            .with_merge_operator(Arc::new(CheapTableMergeOperator));
+            .with_merge_operator(Arc::new(CheapTableMergeOperator))
+            .with_metrics_recorder(cheaptable_obs::metrics::SlateRecorder::new(path.clone()));
+        if self.config.embedded_compaction {
+            let compactor = CompactorBuilder::new(path, Arc::clone(&self.object_store))
+                .with_options(compactor_options.unwrap_or_default())
+                .with_compaction_filter_supplier(Arc::new(self.config.ttl_purge.clone()));
+            b = b.with_compactor_builder(compactor);
+        }
         if let Some(c) = &self.cache {
             b = b.with_db_cache(Arc::clone(c), cache_id(&self.prefix));
         }
@@ -634,9 +686,12 @@ impl ShardStore {
             }
         };
         tracing::debug!(prefix = %self.prefix, ?applied, "opened shard");
+        let stop_flusher = CancellationToken::new();
         let flusher = tokio::spawn(age_flusher(
             db.clone(),
+            stop_flusher.clone(),
             Arc::clone(&self.dirty_since_ms),
+            Arc::clone(&self.unflushed_bytes),
             self.clock,
             self.config.memtable_flush_age,
         ));
@@ -644,6 +699,7 @@ impl ShardStore {
             db,
             applied: Mutex::new(applied),
             flusher,
+            stop_flusher,
         })
     }
 }
@@ -675,19 +731,31 @@ fn range_is_empty(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
 
 /// Flushes the MemTable once its oldest unflushed write is `age` old (FR-3.2).
 /// The size trigger is SlateDB's own `l0_sst_size_bytes`.
-async fn age_flusher(db: Db, dirty_since_ms: Arc<AtomicU64>, clock: Instant, age: Duration) {
+async fn age_flusher(
+    db: Db,
+    stop: CancellationToken,
+    dirty_since_ms: Arc<AtomicU64>,
+    unflushed_bytes: Arc<AtomicU64>,
+    clock: Instant,
+    age: Duration,
+) {
     let tick = (age / 4).max(Duration::from_millis(10));
     let age_ms = age.as_millis() as u64;
     let mut t = tokio::time::interval(tick);
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        t.tick().await;
+        // Stops only between flushes, never inside one.
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = t.tick() => {}
+        }
         let since = dirty_since_ms.load(Ordering::Acquire);
         let now = clock.elapsed().as_millis() as u64;
         if since == 0 || now.saturating_sub(since) < age_ms {
             continue;
         }
         dirty_since_ms.store(0, Ordering::Release);
+        unflushed_bytes.store(0, Ordering::Relaxed);
         if let Err(e) = db.flush().await {
             if matches!(e.kind(), slatedb::ErrorKind::Closed(_)) {
                 return;

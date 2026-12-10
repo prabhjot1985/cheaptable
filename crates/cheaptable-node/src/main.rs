@@ -88,6 +88,10 @@ struct Args {
     memtable_flush_mb: usize,
     #[arg(long, env = "CT_IDLE_PARK_AFTER_SEC", default_value_t = 300)]
     idle_park_after_sec: u64,
+    /// Leave compaction and S3 garbage collection to `cheaptable-compactor`
+    /// workers instead of running them in-process (FR-3.5).
+    #[arg(long, env = "CT_REMOTE_COMPACTION")]
+    remote_compaction: bool,
     /// Data-plane requests running at once; more queue per tenant and are
     /// let in fairly (weighted fair queueing).
     #[arg(long, env = "CT_MAX_INFLIGHT", default_value_t = 512)]
@@ -96,6 +100,8 @@ struct Args {
     /// yet waits for it.
     #[arg(long, env = "CT_ROUTE_WAIT_MS", default_value_t = 1000)]
     route_wait_ms: u64,
+    #[command(flatten)]
+    obs: cheaptable_obs::ObsArgs,
 }
 
 fn object_store(args: &Args) -> anyhow::Result<Arc<dyn ObjectStore>> {
@@ -136,12 +142,9 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Logs go to stderr; stdout carries only the `listening on` line.
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
     let args = Args::parse();
+    // Logs go to stderr; stdout carries only the `listening on` line.
+    let obs = cheaptable_obs::init("cheaptable-node", &args.obs)?;
     tracing::info!(?args, "starting cheaptable-node");
 
     let config = match &args.shards_config {
@@ -175,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
     opts.store_config.memtable_flush_age = Duration::from_millis(args.memtable_flush_age_ms);
     opts.store_config.memtable_flush_bytes = args.memtable_flush_mb * 1024 * 1024;
     opts.store_config.idle_park_after = Duration::from_secs(args.idle_park_after_sec);
+    opts.store_config.embedded_compaction = !args.remote_compaction;
     opts.max_inflight = args.max_inflight;
     opts.tls = args.tls.load().context("internal TLS")?;
     opts.route_wait = Duration::from_millis(args.route_wait_ms);
@@ -250,5 +254,6 @@ async fn main() -> anyhow::Result<()> {
         Some(agent) => agent.shutdown().await?,
         None => node.shutdown().await?,
     }
+    obs.shutdown();
     Ok(())
 }

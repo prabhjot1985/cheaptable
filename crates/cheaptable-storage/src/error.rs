@@ -26,6 +26,9 @@ pub enum StorageError {
     StaleEpoch { got: u64, applied: u64 },
     #[error("corrupt applied-position record")]
     CorruptPosition,
+    /// SlateDB did not close within the bound; the shard is not released.
+    #[error("closing SlateDB timed out")]
+    CloseTimeout,
 }
 
 impl StorageError {

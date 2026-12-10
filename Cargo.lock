@@ -403,11 +403,17 @@ name = "cheaptable-compactor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "cheaptable-meta",
+ "cheaptable-obs",
  "cheaptable-storage",
  "clap",
+ "futures",
+ "slatedb",
+ "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -416,15 +422,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "cheaptable-core",
  "cheaptable-meta",
  "cheaptable-net",
+ "cheaptable-obs",
  "cheaptable-proto",
+ "cheaptable-storage",
  "clap",
  "etcd-client",
+ "futures",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
+ "slatedb",
  "thiserror 2.0.21",
  "tokio",
  "tonic",
@@ -449,22 +461,33 @@ name = "cheaptable-integration-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "cheaptable-compactor",
  "cheaptable-control",
  "cheaptable-core",
  "cheaptable-meta",
  "cheaptable-net",
  "cheaptable-node",
+ "cheaptable-obs",
  "cheaptable-proto",
  "cheaptable-storage",
  "cheaptable-wal",
  "etcd-client",
+ "futures",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "rcgen",
  "reqwest",
+ "ring",
  "serde_json",
  "slatedb",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tonic",
+ "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "uuid",
 ]
@@ -513,6 +536,7 @@ dependencies = [
  "cheaptable-core",
  "cheaptable-meta",
  "cheaptable-net",
+ "cheaptable-obs",
  "cheaptable-proto",
  "cheaptable-storage",
  "cheaptable-wal",
@@ -531,6 +555,26 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "cheaptable-obs"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "clap",
+ "http",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "prometheus",
+ "slatedb-common",
+ "tokio",
+ "tonic",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -572,14 +616,17 @@ dependencies = [
 name = "cheaptable-storage"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "cheaptable-core",
+ "cheaptable-obs",
  "foyer",
  "futures",
  "slatedb",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
  "xxhash-rust",
 ]
@@ -589,6 +636,7 @@ name = "cheaptable-wal"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "cheaptable-obs",
  "crc32c",
  "io-uring",
  "libc",
@@ -2132,6 +2180,66 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "opentelemetry"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b84bcd6ae87133e903af7ef497404dda70c60d0ea14895fc8a5e6722754fc2a0"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "opentelemetry-otlp"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1f69cd6acbb9af919df949cd1ec9e5e7fdc2ef15d234b6b795aaa525cc02f71f"
+dependencies = [
+ "http",
+ "opentelemetry",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost",
+ "thiserror 2.0.21",
+ "tokio",
+ "tonic",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7175df06de5eaee9909d4805a3d07e28bb752c34cab57fa9cff549da596b30f"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e14ae4f5991976fd48df6d843de219ca6d31b01daaab2dad5af2badeded372bd"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "percent-encoding",
+ "rand 0.9.5",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "ouroboros"
 version = "0.18.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2336,6 +2444,20 @@ dependencies = [
  "syn 2.0.119",
  "version_check",
  "yansi",
+]
+
+[[package]]
+name = "prometheus"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ca5326d8d0b950a9acd87e6a3f94745394f62e4dae1b1ee22b2bc0c394af43a"
+dependencies = [
+ "cfg-if",
+ "fnv",
+ "lazy_static",
+ "memchr",
+ "parking_lot",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3666,6 +3788,22 @@ dependencies = [
  "log",
  "once_cell",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-opentelemetry"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ac28f2d093c6c477eaa76b23525478f38de514fa9aeb1285738d4b97a9552fc"
+dependencies = [
+ "js-sys",
+ "opentelemetry",
+ "smallvec",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
+ "tracing-subscriber",
+ "web-time",
 ]
 
 [[package]]

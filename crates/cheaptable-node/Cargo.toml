@@ -23,6 +23,7 @@ tokio-stream.workspace = true
 futures.workspace = true
 tonic.workspace = true
 cheaptable-net.workspace = true
+cheaptable-obs.workspace = true
 axum.workspace = true
 clap.workspace = true
 anyhow.workspace = true

@@ -84,7 +84,7 @@ variable "storage" {
     root_volume_gb = optional(number, 30)
   })
   default     = {}
-  description = "Partition nodes (class storage), round-robin over the AZs. The instance type must have instance-store NVMe: it is formatted and mounted at /nvme for the WAL and FoyerCache."
+  description = "Partition nodes (class storage), round-robin over the AZs. The instance type must have instance-store NVMe: it is formatted and mounted at /nvme for the WAL and FoyerCache. A type without one (a t4g dev cell) keeps /nvme on the root volume."
 }
 
 variable "edge" {

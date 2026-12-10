@@ -50,3 +50,38 @@ jobs:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
+
+  proxy:
+    # tests/integration/tests/proxy.rs against a real valkv-apg in etcd mode.
+    # A release with etcd mode (#17) and percent-decoded path_segment keys (#19).
+    runs-on: ubuntu-latest
+    services:
+      etcd:
+        image: quay.io/coreos/etcd:v3.5.17
+        ports: ["2379:2379"]
+        env:
+          ETCD_LISTEN_CLIENT_URLS: http://0.0.0.0:2379
+          ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
+    env:
+      CT_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
+      APG_REF: v0.1.6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: VALKV-LABS/valkv-apg
+          ref: ${{ env.APG_REF }}
+          path: valkv-apg
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            valkv-apg -> target
+      - run: cargo build --manifest-path valkv-apg/Cargo.toml -p apg-proxy --bin valkv-apg
+      - run: cargo test -p cheaptable-integration-tests --test proxy
+        env:
+          CT_TEST_APG_BIN: ${{ github.workspace }}/valkv-apg/target/debug/valkv-apg

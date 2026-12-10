@@ -86,6 +86,7 @@ struct Rest {
     http: reqwest::Client,
     base: String,
     key: Option<String>,
+    bearer: Option<String>,
 }
 
 impl Rest {
@@ -94,15 +95,27 @@ impl Rest {
             http: apg.client(&[host(tenant)]),
             base: apg.base(&host(tenant)),
             key: key.map(String::from),
+            bearer: None,
+        }
+    }
+
+    /// Authenticates with `Authorization: Bearer <jwt>` instead of a key.
+    fn with_jwt(apg: &Apg, tenant: &str, jwt: &str) -> Self {
+        Self {
+            bearer: Some(jwt.into()),
+            ..Self::new(apg, tenant, None)
         }
     }
 
     fn req(&self, m: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let r = self.http.request(m, format!("{}{path}", self.base));
-        match &self.key {
-            Some(k) => r.header("x-api-key", k),
-            None => r,
+        let mut r = self.http.request(m, format!("{}{path}", self.base));
+        if let Some(k) = &self.key {
+            r = r.header("x-api-key", k);
         }
+        if let Some(t) = &self.bearer {
+            r = r.bearer_auth(t);
+        }
+        r
     }
 
     async fn create_table(&self, name: &str, shards: u32, mode: &str) -> reqwest::Response {
@@ -578,6 +591,406 @@ async fn proxy_cold_starts_from_its_cache() {
     eprintln!("cold start to first served request, etcd down: {served:?}");
     assert!(served < Duration::from_millis(200), "cold start {served:?}");
 
+    drop(apg);
+    drop_prefix(&c, &prefix).await;
+    c.shutdown().await;
+}
+
+/// An identity provider for tests: an ES256 key and its JWKS over HTTP.
+struct Issuer {
+    key: ring::signature::EcdsaKeyPair,
+    kid: String,
+    jwks_url: String,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+const ISSUER: &str = "https://idp.test";
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+
+impl Issuer {
+    async fn start(kid: &str) -> Issuer {
+        let key = Self::key();
+        // Uncompressed point: 0x04 || x || y.
+        let p = ring::signature::KeyPair::public_key(&key).as_ref().to_vec();
+        let jwks = json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
+            "x": b64(&p[1..33]), "y": b64(&p[33..65]),
+        }] });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let j = jwks.clone();
+                async move { axum::Json(j) }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Issuer {
+            key,
+            kid: kid.into(),
+            jwks_url: format!("http://{addr}/jwks"),
+            _server: server,
+        }
+    }
+
+    fn key() -> ring::signature::EcdsaKeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap()
+    }
+
+    fn token(&self, claims: Value) -> String {
+        sign(&self.key, &self.kid, claims)
+    }
+
+    /// A valid token for `role` (`readonly`, `readwrite` or `admin`).
+    fn role(&self, role: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        self.token(json!({
+            "iss": ISSUER, "aud": "cheaptable", "sub": "user-1",
+            "iat": now, "exp": now + 600, "ct_role": role,
+        }))
+    }
+}
+
+fn sign(key: &ring::signature::EcdsaKeyPair, kid: &str, claims: Value) -> String {
+    let head = json!({ "alg": "ES256", "typ": "JWT", "kid": kid });
+    let input = format!(
+        "{}.{}",
+        b64(head.to_string().as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let sig = key
+        .sign(&ring::rand::SystemRandom::new(), input.as_bytes())
+        .unwrap();
+    format!("{input}.{}", b64(sig.as_ref()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jwt_roles_from_the_tenants_identity_provider() {
+    let Some(etcd) = etcd() else { return };
+    let Some(bin) = apg_bin() else { return };
+    let _serial = SERIAL.lock().await;
+    let (mut c, prefix) = apg_cluster(etcd.clone()).await;
+    c.start_nodes(&["az-a"], 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let apg = Apg::start(&bin, &etcd, &prefix, "apg-1", &dir.path().join("apg"));
+    let idp = Issuer::start("k1").await;
+
+    c.tenant_admin()
+        .await
+        .create_tenant(pb::CreateTenantRequest {
+            tenant_id: "jwtco".into(),
+            jwt: Some(pb::JwtConfig {
+                issuer: ISSUER.into(),
+                jwks_url: idp.jwks_url.clone(),
+                audiences: vec!["cheaptable".into()],
+                role_claim: "ct_role".into(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    apg.wait_ready(Duration::from_secs(15)).await;
+
+    // The role claim picks the role: admin manages tables...
+    let admin = Rest::with_jwt(&apg, "jwtco", &idp.role("admin"));
+    until("create jwtco/orders", StatusCode::CREATED, || {
+        admin.create_table("orders", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    // ...readwrite writes...
+    let rw = Rest::with_jwt(&apg, "jwtco", &idp.role("readwrite"));
+    until("jwt write", StatusCode::OK, || {
+        rw.upsert("orders", "p", "r", 42)
+    })
+    .await;
+    assert_eq!(
+        rw.create_table("t2", 1, "NON_HA_SINGLE_NODE")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // ...readonly only reads.
+    let ro = Rest::with_jwt(&apg, "jwtco", &idp.role("readonly"));
+    assert_eq!(ro.get("orders", "p", "r").await, (StatusCode::OK, Some(42)));
+    assert_eq!(
+        ro.upsert("orders", "p", "r", 1).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Refused: no token, an unknown role, expired, wrong issuer or audience,
+    // a key the issuer does not publish, a tampered payload.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = |f: &dyn Fn(&mut Value)| {
+        let mut v = json!({
+            "iss": ISSUER, "aud": "cheaptable", "iat": now, "exp": now + 600,
+            "ct_role": "readwrite",
+        });
+        f(&mut v);
+        v
+    };
+    let refused = [
+        (
+            "unknown role",
+            idp.token(claims(&|v| v["ct_role"] = json!("root"))),
+        ),
+        (
+            "expired",
+            idp.token(claims(&|v| v["exp"] = json!(now - 3600))),
+        ),
+        (
+            "issuer",
+            idp.token(claims(&|v| v["iss"] = json!("https://evil.test"))),
+        ),
+        (
+            "audience",
+            idp.token(claims(&|v| v["aud"] = json!("other"))),
+        ),
+        ("foreign key", sign(&Issuer::key(), "k1", claims(&|_| {}))),
+        ("tampered", {
+            let t = idp.role("readonly");
+            let mut parts: Vec<String> = t.split('.').map(String::from).collect();
+            parts[1] = b64(claims(&|_| {}).to_string().as_bytes());
+            parts.join(".")
+        }),
+    ];
+    for (what, token) in &refused {
+        let s = Rest::with_jwt(&apg, "jwtco", token)
+            .upsert("orders", "p", "r", 666)
+            .await
+            .status();
+        assert!(
+            s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN,
+            "{what}: {s}"
+        );
+    }
+    let s = Rest::new(&apg, "jwtco", None)
+        .upsert("orders", "p", "r", 666)
+        .await
+        .status();
+    assert!(
+        s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN,
+        "anonymous: {s}"
+    );
+    assert_eq!(ro.get("orders", "p", "r").await, (StatusCode::OK, Some(42)));
+    // Another tenant's host does not take this tenant's tokens.
+    create_tenant(&c, "other", Default::default()).await;
+    let cross = Rest::with_jwt(&apg, "other", &idp.role("admin"));
+    let s = cross
+        .create_table("orders", 1, "NON_HA_SINGLE_NODE")
+        .await
+        .status();
+    assert!(
+        s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+        "cross-tenant: {s}"
+    );
+    assert!(c.table("other", "orders").await.is_none());
+    drop(apg);
+    drop_prefix(&c, &prefix).await;
+    c.shutdown().await;
+}
+
+fn p99(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[(v.len() * 99 / 100).min(v.len() - 1)]
+}
+
+/// Spec §8.3 end to end: a tenant flooding a node through the proxy queues
+/// behind its own backlog (start-time fair queueing on the node); a quiet
+/// tenant on the same node is let in at the next free slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn noisy_tenant_does_not_raise_a_quiet_tenants_latency() {
+    let Some(etcd) = etcd() else { return };
+    let Some(bin) = apg_bin() else { return };
+    let _serial = SERIAL.lock().await;
+    let (mut c, prefix) = apg_cluster(etcd.clone()).await;
+    // Few slots and slow syncs: the node, not the test, is the bottleneck.
+    c.node_max_inflight = Some(4);
+    c.start_nodes(&["az-a"], 1).await;
+    let node = c.nodes.keys().next().unwrap().clone();
+    let dir = tempfile::tempdir().unwrap();
+    let apg = Apg::start(&bin, &etcd, &prefix, "apg-1", &dir.path().join("apg"));
+    create_tenant(&c, "noisy", Default::default()).await;
+    create_tenant(&c, "quiet", Default::default()).await;
+    let noisy_key = api_key(&c, "noisy", pb::ApiKeyRole::TenantAdmin).await;
+    let quiet_key = api_key(&c, "quiet", pb::ApiKeyRole::TenantAdmin).await;
+    apg.wait_ready(Duration::from_secs(15)).await;
+    let noisy = Rest::new(&apg, "noisy", Some(&noisy_key));
+    let quiet = Rest::new(&apg, "quiet", Some(&quiet_key));
+    until("create noisy", StatusCode::CREATED, || {
+        noisy.create_table("t", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    until("create quiet", StatusCode::CREATED, || {
+        quiet.create_table("t", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    until("noisy route", StatusCode::OK, || {
+        noisy.upsert("t", "p", "r", 0)
+    })
+    .await;
+    until("quiet route", StatusCode::OK, || {
+        quiet.upsert("t", "p", "r", 0)
+    })
+    .await;
+    let sync = Duration::from_millis(10);
+    c.nodes[&node].sync_delay.set(sync);
+
+    async fn quiet_run(quiet: &Rest, n: usize) -> Vec<Duration> {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = Instant::now();
+            let r = quiet.upsert("t", "p", &format!("r{i}"), i as i64).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            out.push(t.elapsed());
+        }
+        out
+    }
+    let alone = p99(quiet_run(&quiet, 50).await);
+
+    // 64 writers flood the same node.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noisy_lat = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut flood = vec![];
+    for w in 0..64 {
+        let r = Rest::new(&apg, "noisy", Some(&noisy_key));
+        let (stop, lat) = (stop.clone(), noisy_lat.clone());
+        flood.push(tokio::spawn(async move {
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                let s = r
+                    .upsert("t", &format!("w{w}"), &format!("r{i}"), i)
+                    .await
+                    .status();
+                if s == StatusCode::OK {
+                    lat.lock().unwrap().push(t.elapsed());
+                }
+                i += 1;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let loaded = p99(quiet_run(&quiet, 50).await);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for f in flood {
+        f.await.unwrap();
+    }
+    let noisy_p50 = {
+        let mut v = noisy_lat.lock().unwrap().clone();
+        v.sort();
+        v[v.len() / 2]
+    };
+    eprintln!("quiet p99 alone {alone:?}, under load {loaded:?}; noisy p50 {noisy_p50:?}");
+    // FIFO would put each quiet write behind ~60 queued noisy ones, i.e.
+    // ~15 rounds of 4 slots: >= 150 ms. Fair queueing: about one round.
+    assert!(
+        noisy_p50 > loaded,
+        "the flood did not queue: noisy p50 {noisy_p50:?}, quiet p99 {loaded:?}"
+    );
+    assert!(
+        loaded < alone + sync * 6,
+        "quiet p99 {loaded:?} under load vs {alone:?} alone"
+    );
+    c.nodes[&node].sync_delay.set(Duration::ZERO);
+    drop(apg);
+    drop_prefix(&c, &prefix).await;
+    c.shutdown().await;
+}
+
+/// apg → nodes and controllers over mutual TLS: the controller publishes the
+/// internal CA and the proxy's client certificate, its key sealed with the
+/// proxies' APG_SECRET_KEY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_reaches_nodes_over_mutual_tls() {
+    use base64::Engine;
+    use cheaptable_control::apg::{UpstreamMaterial, UpstreamTls};
+    use cheaptable_integration_tests::pki::TestCa;
+    let Some(etcd) = etcd() else { return };
+    let Some(bin) = apg_bin() else { return };
+    let _serial = SERIAL.lock().await;
+    let ca = TestCa::new("cheaptable test CA");
+    let (cert_pem, key_pem) = ca.leaf("cheaptable-proxy");
+    let secret = [42u8; 32];
+    let secret_b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+    let prefix = format!("/ct-apg-test/{}/", uuid::Uuid::now_v7());
+    let mut c = Cluster::new(etcd.clone()).await;
+    c.tls = Some(ca.tls());
+    let (p, ca_pem) = (prefix.clone(), ca.ca_pem.clone());
+    c.controller_config = Box::new(move |id, endpoint| {
+        let mut cfg = ControllerConfig::new(id, endpoint);
+        cfg.reconcile_interval = Duration::from_millis(250);
+        cfg.election_ttl = Duration::from_secs(2);
+        let mut apg = ApgConfig::new(&p, BASE);
+        apg.base_domain_tls = "none".into();
+        apg.upstream = UpstreamTls {
+            enabled: true,
+            server_name: Some(cheaptable_net::DEFAULT_SERVER_NAME.into()),
+            material: Some(UpstreamMaterial {
+                ca_pem: ca_pem.clone(),
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+                secret_key: secret,
+            }),
+            ..Default::default()
+        };
+        cfg.apg = Some(apg);
+        cfg
+    });
+    c.start_controller("ctl-1").await;
+    c.start_nodes(&["az-a"], 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let apg = Apg::start_with_env(
+        &bin,
+        &etcd,
+        &prefix,
+        "apg-1",
+        &dir.path().join("apg"),
+        &[("APG_SECRET_KEY", &secret_b64)],
+    );
+    create_tenant(&c, "acme", Default::default()).await;
+    let key = api_key(&c, "acme", pb::ApiKeyRole::TenantAdmin).await;
+    apg.wait_ready(Duration::from_secs(15)).await;
+
+    // Table management (proxy → controller) and data (proxy → node), both TLS.
+    let r = Rest::new(&apg, "acme", Some(&key));
+    until("create over mTLS", StatusCode::CREATED, || {
+        r.create_table("orders", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    until("write over mTLS", StatusCode::OK, || {
+        r.upsert("orders", "p", "r", 5)
+    })
+    .await;
+    assert_eq!(r.get("orders", "p", "r").await, (StatusCode::OK, Some(5)));
+
+    // The key is in etcd only sealed.
+    let kv = c
+        .meta
+        .client()
+        .get(
+            format!("{prefix}resources/certificate/ct.upstream-client"),
+            None,
+        )
+        .await
+        .unwrap();
+    let stored = String::from_utf8_lossy(kv.kvs()[0].value()).into_owned();
+    assert!(stored.contains("key_ciphertext") && !stored.contains("PRIVATE KEY"));
     drop(apg);
     drop_prefix(&c, &prefix).await;
     c.shutdown().await;

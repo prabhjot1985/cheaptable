@@ -23,6 +23,7 @@
 #   VALUES    the values file (default: workloads/values.env)
 #   TEMPLATES the manifest templates (default: workloads/templates)
 #   IMAGE_TAG sets CHEAPTABLE_TAG; vX.Y.Z or dev-<git sha>
+#   BINARIES  images to build (default: node, control, compactor)
 #   VALKVORK  the valkvork CLI (default: on PATH, else ../../../valkvork/target/*/valkvork)
 #
 # Another Terraform root with the same `deploy` output can reuse this script
@@ -38,7 +39,7 @@ VALUES="${VALUES:-$HERE/workloads/values.env}"
 TEMPLATES="${TEMPLATES:-$HERE/workloads/templates}"
 TIMEOUT="${TIMEOUT:-600}"
 LOCAL_PORT="${LOCAL_PORT:-50052}"
-BINARIES="cheaptable-node cheaptable-control cheaptable-compactor"
+BINARIES="${BINARIES:-cheaptable-node cheaptable-control cheaptable-compactor}"
 
 die() { echo "error: $*" >&2; exit 1; }
 command="${1:-}"; shift || true
@@ -224,7 +225,9 @@ cmd_ui() {
   echo "==> https://localhost:$LOCAL_PORT/ui"
   echo "    token: aws ssm get-parameter --region $REGION --with-decryption --name $SSM_PREFIX/controller/admin_token"
   echo "    Ctrl-C to stop."
-  wait "$FORWARD_PID" 2>/dev/null || while sleep 3600; do :; done
+  # The forward is disowned, so `wait` would return at once: poll it.
+  while kill -0 "$FORWARD_PID" 2>/dev/null; do sleep 2; done
+  die "the port forward ended"
 }
 
 # Drain the node's workloads, replace its instance (current AMI and user

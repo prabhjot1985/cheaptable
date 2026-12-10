@@ -18,6 +18,18 @@
 //! The shard applies a frame to SlateDB, and acknowledges it, only once it is
 //! durable locally and `quorum >= lsn`: 2 of 3 disks in different AZs.
 //!
+//! # Joining backups
+//! A backup `L` that replaces backup `X` first joins as a learner: it gets
+//! every frame like a backup, but does not count for the read lease (the
+//! controller does not fence it in a failover). Until the controller swaps it
+//! in, a frame counts as acknowledged by a backup only if the other backup
+//! `B` has it, or both `X` and `L` do (joint quorum: `max(B, min(X, L))`, as
+//! logs are prefixes of the primary's). So every acknowledged write is on a
+//! majority of both `{P, B, X}` and `{P, B, L}`, and neither a failover
+//! during the change nor the swap loses one. A learner that has everything
+//! acknowledged is reported caught up ([`Replicator::caught_up`]); the
+//! controller swaps it in then.
+//!
 //! # Read lease
 //! Heartbeats go out every `heartbeat`; a backup echoes the id (the send time)
 //! after checking it has not been fenced above this epoch. The primary serves
@@ -44,6 +56,9 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::replication::{MAX_MESSAGE_BYTES, PeerDirectory, ReplConfig, current_epoch};
 
+/// A joining backup and the backup it replaces.
+pub type Learner = (String, String);
+
 /// What a primary shard's replicator needs to start.
 pub struct ReplicatorSpec {
     pub table_id: String,
@@ -51,6 +66,9 @@ pub struct ReplicatorSpec {
     pub epoch: u64,
     pub node_id: String,
     pub replicas: Vec<String>,
+    /// Joining backups (learners): streamed to, counted jointly with the
+    /// backup each replaces (see the module docs).
+    pub learners: Vec<Learner>,
     /// Highest LSN durable in S3: a reset backup starts after it.
     pub flushed_lsn: u64,
     /// Frames above `flushed_lsn` already in the local WAL, encoded, in order.
@@ -82,9 +100,12 @@ struct Peer {
     task: JoinHandle<()>,
 }
 
+/// A frame queued for the backups, with the trace context of its write.
+type Queued = (u64, Bytes, String);
+
 #[derive(Default)]
 struct Buffer {
-    frames: VecDeque<(u64, Bytes)>,
+    frames: VecDeque<Queued>,
     bytes: usize,
 }
 
@@ -93,15 +114,15 @@ impl Buffer {
         self.frames.front().map(|f| f.0)
     }
 
-    fn get(&self, lsn: u64) -> Option<&Bytes> {
+    fn get(&self, lsn: u64) -> Option<&Queued> {
         let first = self.first()?;
         let i = lsn.checked_sub(first)? as usize;
-        self.frames.get(i).map(|f| &f.1)
+        self.frames.get(i)
     }
 
     fn pop_through(&mut self, lsn: u64) {
         while self.first().is_some_and(|f| f <= lsn) {
-            if let Some((_, b)) = self.frames.pop_front() {
+            if let Some((_, b, _)) = self.frames.pop_front() {
                 self.bytes -= b.len();
             }
         }
@@ -126,6 +147,8 @@ pub struct Replicator {
     fenced: watch::Sender<Option<u64>>,
     stopped: watch::Sender<bool>,
     peers: Mutex<HashMap<String, Peer>>,
+    /// Learners, by node, with the backup each replaces (module docs).
+    learners: Mutex<HashMap<String, String>>,
 }
 
 /// Why a stream ended.
@@ -145,7 +168,7 @@ impl Replicator {
         let mut buf = Buffer::default();
         for (lsn, b) in spec.tail {
             buf.bytes += b.len();
-            buf.frames.push_back((lsn, b));
+            buf.frames.push_back((lsn, b, String::new()));
         }
         let r = Arc::new(Replicator {
             table_id: spec.table_id,
@@ -163,8 +186,9 @@ impl Replicator {
             fenced: watch::Sender::new(None),
             stopped: watch::Sender::new(false),
             peers: Mutex::new(HashMap::new()),
+            learners: Mutex::new(Default::default()),
         });
-        r.set_replicas(&spec.replicas);
+        r.set_members(&spec.replicas, &spec.learners);
         r
     }
 
@@ -177,24 +201,52 @@ impl Replicator {
     }
 
     /// Queues frame `lsn` for every backup. Call in LSN order (under the
-    /// shard's sequencer lock).
+    /// shard's sequencer lock), in the span of the write: its trace context
+    /// travels with the frame.
     pub fn push(&self, lsn: u64, frame: Bytes) {
+        let trace = cheaptable_obs::trace::current_traceparent().unwrap_or_default();
         {
             let mut b = self.buf.lock().unwrap();
             b.bytes += frame.len();
-            b.frames.push_back((lsn, frame));
+            b.frames.push_back((lsn, frame, trace));
             while b.bytes > self.cfg.buffer_bytes && b.frames.len() > 1 {
-                if let Some((_, f)) = b.frames.pop_front() {
+                if let Some((_, f, _)) = b.frames.pop_front() {
                     b.bytes -= f.len();
                 }
             }
         }
         self.last_lsn.send_replace(lsn);
+        self.record_lag();
+    }
+
+    fn labels(&self) -> [String; 2] {
+        [self.table_id.clone(), self.shard_id.to_string()]
+    }
+
+    /// Frames written but not yet fsynced on any backup.
+    fn record_lag(&self) {
+        let lag = self.last_lsn.borrow().saturating_sub(*self.quorum.borrow());
+        let l = self.labels();
+        metrics::QUORUM_LAG
+            .with_label_values(&[l[0].as_str(), l[1].as_str()])
+            .set(lag as i64);
     }
 
     /// The backup set changed (healing, drain): streams to removed nodes stop,
-    /// new ones start. Only current backups count towards the quorum.
-    pub fn set_replicas(self: &Arc<Self>, ids: &[String]) {
+    /// new ones start. Only `replicas` count towards the quorum and the read
+    /// lease; `learners` are streamed to.
+    pub fn set_members(self: &Arc<Self>, replicas: &[String], learners: &[Learner]) {
+        *self.learners.lock().unwrap() = learners
+            .iter()
+            .filter(|(l, _)| !replicas.contains(l))
+            .cloned()
+            .collect();
+        let ids: Vec<String> = replicas
+            .iter()
+            .cloned()
+            .chain(learners.iter().map(|(l, _)| l.clone()))
+            .collect();
+        let ids = &ids;
         let mut peers = self.peers.lock().unwrap();
         peers.retain(|id, p| {
             let keep = ids.contains(id);
@@ -213,8 +265,50 @@ impl Replicator {
         }
     }
 
+    /// Voting backups, sorted.
     pub fn replicas(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.peers.lock().unwrap().keys().cloned().collect();
+        let learners = self.learners.lock().unwrap().clone();
+        let mut v: Vec<String> = self
+            .peers
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| !learners.contains_key(*k))
+            .cloned()
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Joining backups `(node, replaces)`, sorted.
+    pub fn learners(&self) -> Vec<Learner> {
+        let mut v: Vec<Learner> = self
+            .learners
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(l, x)| (l.clone(), x.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Learners that hold everything acknowledged (connected and fsynced up
+    /// to the quorum): ready to be swapped in.
+    pub fn caught_up(&self) -> Vec<String> {
+        let learners = self.learners.lock().unwrap().clone();
+        let q = self.quorum();
+        let peers = self.peers.lock().unwrap();
+        let mut v: Vec<String> = learners
+            .keys()
+            .filter(|l| {
+                peers.get(*l).is_some_and(|p| {
+                    p.stats.connected.load(Ordering::Acquire)
+                        && p.stats.acked.load(Ordering::Acquire) >= q
+                })
+            })
+            .cloned()
+            .collect();
         v.sort();
         v
     }
@@ -265,12 +359,14 @@ impl Replicator {
 
     /// Whether some backup confirmed this primary's epoch within the read lease.
     pub fn lease_valid(&self) -> bool {
+        let learners = self.learners.lock().unwrap().clone();
         let latest = self
             .peers
             .lock()
             .unwrap()
-            .values()
-            .map(|p| p.stats.confirmed_ms.load(Ordering::Acquire))
+            .iter()
+            .filter(|(id, _)| !learners.contains_key(*id))
+            .map(|(_, p)| p.stats.confirmed_ms.load(Ordering::Acquire))
             .max()
             .unwrap_or(0);
         latest > 0 && self.now_ms().saturating_sub(latest) < self.cfg.read_lease.as_millis() as u64
@@ -312,6 +408,8 @@ impl Replicator {
 
     /// Stops every stream; quorum waiters fail.
     pub fn stop(&self) {
+        let l = self.labels();
+        let _ = metrics::QUORUM_LAG.remove_label_values(&[l[0].as_str(), l[1].as_str()]);
         self.stopped.send_replace(true);
         for p in self.peers.lock().unwrap().values() {
             p.task.abort();
@@ -320,11 +418,29 @@ impl Replicator {
 
     fn recompute(&self) {
         let (max, min) = {
+            let learners = self.learners.lock().unwrap().clone();
             let peers = self.peers.lock().unwrap();
-            let acked = peers
-                .values()
-                .map(|p| p.stats.acked.load(Ordering::Acquire));
-            (acked.clone().max().unwrap_or(0), acked.min().unwrap_or(0))
+            let acked = |id: &str| {
+                peers
+                    .get(id)
+                    .map_or(0, |p| p.stats.acked.load(Ordering::Acquire))
+            };
+            let (mut max, mut min) = (0, None::<u64>);
+            for (id, p) in peers.iter() {
+                let a = p.stats.acked.load(Ordering::Acquire);
+                min = Some(min.map_or(a, |m| m.min(a)));
+                if learners.contains_key(id) {
+                    continue;
+                }
+                // A backup being replaced counts only for what its
+                // replacement also has (joint quorum).
+                let eff = learners
+                    .iter()
+                    .filter(|(_, x)| *x == id)
+                    .fold(a, |e, (l, _)| e.min(acked(l)));
+                max = max.max(eff);
+            }
+            (max, min.unwrap_or(0))
         };
         self.quorum.send_if_modified(|q| {
             if max > *q {
@@ -334,6 +450,7 @@ impl Replicator {
                 false
             }
         });
+        self.record_lag();
         // Every backup has these: no stream needs them from memory.
         self.buf.lock().unwrap().pop_through(min);
     }
@@ -380,7 +497,7 @@ impl Replicator {
             return None;
         }
         if let Some(b) = self.buf.lock().unwrap().get(lsn) {
-            return frame_epoch(b);
+            return frame_epoch(&b.1);
         }
         let durable = self.wal.durable_position().lsn;
         if lsn > durable {
@@ -533,7 +650,7 @@ impl Replicator {
                     // Not durable locally yet: wait for the writer.
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                for (lsn, frame) in frames {
+                for (lsn, frame, traceparent) in frames {
                     let m = pb::ReplicateRequest {
                         msg: Some(Msg::Frame(pb::ReplicateFrame {
                             table_id: String::new(),
@@ -543,6 +660,7 @@ impl Replicator {
                             epoch: frame_epoch(&frame).unwrap_or(self.epoch),
                             lsn,
                             frame: frame.to_vec(),
+                            traceparent,
                         })),
                     };
                     if tx.send(m).await.is_err() {
@@ -595,16 +713,16 @@ impl Replicator {
         &self,
         next: u64,
         reader: &mut Option<TailReader>,
-    ) -> Result<Vec<(u64, Bytes)>, End> {
+    ) -> Result<Vec<Queued>, End> {
         {
             let b = self.buf.lock().unwrap();
             if b.first().is_some_and(|f| f <= next) {
                 let mut out = vec![];
                 let mut bytes = 0;
                 let mut lsn = next;
-                while let Some(f) = b.get(lsn) {
+                while let Some((_, f, t)) = b.get(lsn) {
                     bytes += f.len();
-                    out.push((lsn, f.clone()));
+                    out.push((lsn, f.clone(), t.clone()));
                     lsn += 1;
                     if bytes >= self.cfg.batch_bytes {
                         break;
@@ -636,7 +754,7 @@ impl Replicator {
             .map(|f| {
                 let mut b = bytes::BytesMut::with_capacity(f.encoded_len());
                 f.encode(&mut b);
-                (f.header.lsn, b.freeze())
+                (f.header.lsn, b.freeze(), String::new())
             })
             .collect())
     }
@@ -660,4 +778,20 @@ impl Drop for Replicator {
 /// The epoch in an encoded frame's header.
 fn frame_epoch(frame: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(frame.get(8..16)?.try_into().ok()?))
+}
+
+mod metrics {
+    use std::sync::LazyLock;
+
+    use cheaptable_obs::metrics::gauge_vec;
+    use cheaptable_obs::metrics::prometheus::IntGaugeVec;
+
+    /// Per HA primary shard: frames written but not yet fsynced on a backup.
+    pub static QUORUM_LAG: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        gauge_vec(
+            "ct_replication_quorum_lag_frames",
+            "Frames an HA primary wrote that no backup has fsynced yet",
+            &["table_id", "shard"],
+        )
+    });
 }

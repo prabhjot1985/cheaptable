@@ -249,3 +249,125 @@ async fn zombie_primary_is_fenced() {
     check_rows(&rt(&c), 50, 100).await;
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn force_failover_promotes_the_chosen_backup_without_losing_writes() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = ha_cluster(etcd).await;
+    c.start_nodes(&AZS, 1).await;
+    let table_id = create_ha(&c, "orders").await;
+    write_rows(&rt(&c), 100, 0).await;
+    let s0 = settled(&c, &table_id, Duration::from_secs(10)).await;
+    let target = s0.replicas[1].clone();
+
+    let mut admin = c.cluster_admin().await;
+    let bad = admin
+        .force_failover(pb::ForceFailoverRequest {
+            table_id: table_id.clone(),
+            shard_id: 0,
+            target_node_id: "nope".into(),
+            timeout_sec: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), Code::InvalidArgument, "{bad:?}");
+
+    let r = admin
+        .force_failover(pb::ForceFailoverRequest {
+            table_id: table_id.clone(),
+            shard_id: 0,
+            target_node_id: target.clone(),
+            timeout_sec: 10,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(r.complete, "{r:?}");
+    assert_eq!(r.epoch, s0.epoch + 1);
+    // Every write was acked on the old primary and a backup, and the target
+    // caught up (settled): its log is as long, so it wins.
+    assert_eq!(r.primary_node_id, target);
+    let s1 = c.shard(&table_id, 0).await;
+    assert_eq!(s1.primary_node_id, target);
+    assert!(s1.failover_to.is_none(), "{s1:?}");
+    assert!(s1.replicas.contains(&s0.primary_node_id), "{s1:?}");
+    check_rows(&rt(&c), 100, 0).await;
+    write_rows(&rt(&c), 100, 500).await;
+    check_rows(&rt(&c), 100, 500).await;
+    settled(&c, &table_id, Duration::from_secs(10)).await;
+    c.shutdown().await;
+}
+
+/// A drained backup is replaced add-first: the new backup joins as a learner
+/// while the old one still counts, and is swapped in once it holds every
+/// acknowledged write; the shard never runs with fewer than two backups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn drained_backup_is_replaced_only_after_its_successor_caught_up() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = ha_cluster(etcd).await;
+    c.start_nodes(&AZS, 2).await;
+    let table_id = create_ha(&c, "orders").await;
+    write_rows(&rt(&c), 50, 0).await;
+    let s0 = settled(&c, &table_id, Duration::from_secs(10)).await;
+    let old = s0.replicas[0].clone();
+
+    // Writers keep going through the change; every acked write is recorded.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let acked = std::sync::Mutex::new(Vec::new());
+    let writer = async {
+        let r = rt(&c);
+        let mut i = 0i64;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if r.upsert(&format!("w{i}"), "row", i).await.is_ok() {
+                acked.lock().unwrap().push(i);
+            }
+            i += 1;
+        }
+    };
+    // Watch the record: while a backup joins, the old one is still a voter.
+    let watcher = async {
+        let mut seen = None;
+        for _ in 0..600 {
+            let s = c.shard(&table_id, 0).await;
+            if let Some(j) = &s.joining {
+                assert_eq!(j.replaces, old);
+                assert!(s.replicas.contains(&old), "{s:?}");
+                assert_eq!(s.replicas.len(), 2, "{s:?}");
+                seen = Some(j.node_id.clone());
+            }
+            if let (Some(n), None) = (&seen, &s.joining) {
+                return (n.clone(), s);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no add-first replacement observed");
+    };
+    let change = async {
+        let (res, w) = tokio::join!(c.drain(&old, false, 30), watcher);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        (res, w)
+    };
+    let ((res, (joined, swapped)), ()) = tokio::join!(change, writer);
+    assert!(res.complete, "{res:?}");
+    assert!(swapped.replicas.contains(&joined), "{swapped:?}");
+    assert!(
+        !swapped.log_members().contains(&old.as_str()),
+        "{swapped:?}"
+    );
+    assert_eq!(spread(&c, &swapped).len(), 3, "{swapped:?}");
+
+    // The new backup holds the log: lose the primary.
+    let s1 = settled(&c, &table_id, Duration::from_secs(10)).await;
+    c.crash_node(&s1.primary_node_id).await;
+    check_rows(&rt(&c), 50, 0).await;
+    let acked = acked.lock().unwrap().clone();
+    assert!(!acked.is_empty());
+    for i in acked {
+        assert_eq!(
+            rt(&c).get(&format!("w{i}"), "row").await.unwrap(),
+            Some(i),
+            "w{i}"
+        );
+    }
+    c.shutdown().await;
+}
