@@ -459,6 +459,8 @@ name = "cheaptable-integration-tests"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
  "cheaptable-compactor",
  "cheaptable-control",
  "cheaptable-core",
@@ -475,6 +477,7 @@ dependencies = [
  "opentelemetry_sdk",
  "rcgen",
  "reqwest",
+ "ring",
  "serde_json",
  "slatedb",
  "tempfile",

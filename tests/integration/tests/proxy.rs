@@ -86,6 +86,7 @@ struct Rest {
     http: reqwest::Client,
     base: String,
     key: Option<String>,
+    bearer: Option<String>,
 }
 
 impl Rest {
@@ -94,15 +95,27 @@ impl Rest {
             http: apg.client(&[host(tenant)]),
             base: apg.base(&host(tenant)),
             key: key.map(String::from),
+            bearer: None,
+        }
+    }
+
+    /// Authenticates with `Authorization: Bearer <jwt>` instead of a key.
+    fn with_jwt(apg: &Apg, tenant: &str, jwt: &str) -> Self {
+        Self {
+            bearer: Some(jwt.into()),
+            ..Self::new(apg, tenant, None)
         }
     }
 
     fn req(&self, m: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let r = self.http.request(m, format!("{}{path}", self.base));
-        match &self.key {
-            Some(k) => r.header("x-api-key", k),
-            None => r,
+        let mut r = self.http.request(m, format!("{}{path}", self.base));
+        if let Some(k) = &self.key {
+            r = r.header("x-api-key", k);
         }
+        if let Some(t) = &self.bearer {
+            r = r.bearer_auth(t);
+        }
+        r
     }
 
     async fn create_table(&self, name: &str, shards: u32, mode: &str) -> reqwest::Response {
@@ -578,6 +591,215 @@ async fn proxy_cold_starts_from_its_cache() {
     eprintln!("cold start to first served request, etcd down: {served:?}");
     assert!(served < Duration::from_millis(200), "cold start {served:?}");
 
+    drop(apg);
+    drop_prefix(&c, &prefix).await;
+    c.shutdown().await;
+}
+
+/// An identity provider for tests: an ES256 key and its JWKS over HTTP.
+struct Issuer {
+    key: ring::signature::EcdsaKeyPair,
+    kid: String,
+    jwks_url: String,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+const ISSUER: &str = "https://idp.test";
+
+fn b64(b: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+}
+
+impl Issuer {
+    async fn start(kid: &str) -> Issuer {
+        let key = Self::key();
+        // Uncompressed point: 0x04 || x || y.
+        let p = ring::signature::KeyPair::public_key(&key).as_ref().to_vec();
+        let jwks = json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": kid,
+            "x": b64(&p[1..33]), "y": b64(&p[33..65]),
+        }] });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/jwks",
+            axum::routing::get(move || {
+                let j = jwks.clone();
+                async move { axum::Json(j) }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Issuer {
+            key,
+            kid: kid.into(),
+            jwks_url: format!("http://{addr}/jwks"),
+            _server: server,
+        }
+    }
+
+    fn key() -> ring::signature::EcdsaKeyPair {
+        let rng = ring::rand::SystemRandom::new();
+        let alg = &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap()
+    }
+
+    fn token(&self, claims: Value) -> String {
+        sign(&self.key, &self.kid, claims)
+    }
+
+    /// A valid token for `role` (`readonly`, `readwrite` or `admin`).
+    fn role(&self, role: &str) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        self.token(json!({
+            "iss": ISSUER, "aud": "cheaptable", "sub": "user-1",
+            "iat": now, "exp": now + 600, "ct_role": role,
+        }))
+    }
+}
+
+fn sign(key: &ring::signature::EcdsaKeyPair, kid: &str, claims: Value) -> String {
+    let head = json!({ "alg": "ES256", "typ": "JWT", "kid": kid });
+    let input = format!(
+        "{}.{}",
+        b64(head.to_string().as_bytes()),
+        b64(claims.to_string().as_bytes())
+    );
+    let sig = key
+        .sign(&ring::rand::SystemRandom::new(), input.as_bytes())
+        .unwrap();
+    format!("{input}.{}", b64(sig.as_ref()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jwt_roles_from_the_tenants_identity_provider() {
+    let Some(etcd) = etcd() else { return };
+    let Some(bin) = apg_bin() else { return };
+    let _serial = SERIAL.lock().await;
+    let (mut c, prefix) = apg_cluster(etcd.clone()).await;
+    c.start_nodes(&["az-a"], 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let apg = Apg::start(&bin, &etcd, &prefix, "apg-1", &dir.path().join("apg"));
+    let idp = Issuer::start("k1").await;
+
+    c.tenant_admin()
+        .await
+        .create_tenant(pb::CreateTenantRequest {
+            tenant_id: "jwtco".into(),
+            jwt: Some(pb::JwtConfig {
+                issuer: ISSUER.into(),
+                jwks_url: idp.jwks_url.clone(),
+                audiences: vec!["cheaptable".into()],
+                role_claim: "ct_role".into(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    apg.wait_ready(Duration::from_secs(15)).await;
+
+    // The role claim picks the role: admin manages tables...
+    let admin = Rest::with_jwt(&apg, "jwtco", &idp.role("admin"));
+    until("create jwtco/orders", StatusCode::CREATED, || {
+        admin.create_table("orders", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    // ...readwrite writes...
+    let rw = Rest::with_jwt(&apg, "jwtco", &idp.role("readwrite"));
+    until("jwt write", StatusCode::OK, || {
+        rw.upsert("orders", "p", "r", 42)
+    })
+    .await;
+    assert_eq!(
+        rw.create_table("t2", 1, "NON_HA_SINGLE_NODE")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    // ...readonly only reads.
+    let ro = Rest::with_jwt(&apg, "jwtco", &idp.role("readonly"));
+    assert_eq!(ro.get("orders", "p", "r").await, (StatusCode::OK, Some(42)));
+    assert_eq!(
+        ro.upsert("orders", "p", "r", 1).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Refused: no token, an unknown role, expired, wrong issuer or audience,
+    // a key the issuer does not publish, a tampered payload.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = |f: &dyn Fn(&mut Value)| {
+        let mut v = json!({
+            "iss": ISSUER, "aud": "cheaptable", "iat": now, "exp": now + 600,
+            "ct_role": "readwrite",
+        });
+        f(&mut v);
+        v
+    };
+    let refused = [
+        (
+            "unknown role",
+            idp.token(claims(&|v| v["ct_role"] = json!("root"))),
+        ),
+        (
+            "expired",
+            idp.token(claims(&|v| v["exp"] = json!(now - 3600))),
+        ),
+        (
+            "issuer",
+            idp.token(claims(&|v| v["iss"] = json!("https://evil.test"))),
+        ),
+        (
+            "audience",
+            idp.token(claims(&|v| v["aud"] = json!("other"))),
+        ),
+        ("foreign key", sign(&Issuer::key(), "k1", claims(&|_| {}))),
+        ("tampered", {
+            let t = idp.role("readonly");
+            let mut parts: Vec<String> = t.split('.').map(String::from).collect();
+            parts[1] = b64(claims(&|_| {}).to_string().as_bytes());
+            parts.join(".")
+        }),
+    ];
+    for (what, token) in &refused {
+        let s = Rest::with_jwt(&apg, "jwtco", token)
+            .upsert("orders", "p", "r", 666)
+            .await
+            .status();
+        assert!(
+            s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN,
+            "{what}: {s}"
+        );
+    }
+    let s = Rest::new(&apg, "jwtco", None)
+        .upsert("orders", "p", "r", 666)
+        .await
+        .status();
+    assert!(
+        s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN,
+        "anonymous: {s}"
+    );
+    assert_eq!(ro.get("orders", "p", "r").await, (StatusCode::OK, Some(42)));
+    // Another tenant's host does not take this tenant's tokens.
+    create_tenant(&c, "other", Default::default()).await;
+    let cross = Rest::with_jwt(&apg, "other", &idp.role("admin"));
+    let s = cross
+        .create_table("orders", 1, "NON_HA_SINGLE_NODE")
+        .await
+        .status();
+    assert!(
+        s == StatusCode::UNAUTHORIZED || s == StatusCode::FORBIDDEN || s == StatusCode::NOT_FOUND,
+        "cross-tenant: {s}"
+    );
+    assert!(c.table("other", "orders").await.is_none());
     drop(apg);
     drop_prefix(&c, &prefix).await;
     c.shutdown().await;

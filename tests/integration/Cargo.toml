@@ -35,3 +35,6 @@ reqwest.workspace = true
 serde_json.workspace = true
 cheaptable-net.workspace = true
 rcgen.workspace = true
+ring = "0.17"
+base64.workspace = true
+axum.workspace = true
