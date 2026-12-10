@@ -94,6 +94,11 @@ pub struct ControllerConfig {
     pub failover_lease_wait: Duration,
     /// Replace a backup whose node has been down this long.
     pub heal_grace: Duration,
+    /// Opt-in: reopen a Non-HA shard from S3 on another node once its
+    /// owner's node has been down this long. Writes the owner had not
+    /// flushed to S3 are lost. `None` (default): wait for the node, or for
+    /// a forced drain.
+    pub non_ha_failover_after: Option<Duration>,
     /// Publish the proxy configuration for `valkv-apg` (etcd mode).
     pub apg: Option<crate::apg::ApgConfig>,
     /// Mutual TLS on the listener and to nodes; plain text when unset.
@@ -120,6 +125,7 @@ impl ControllerConfig {
             fence_retry: Duration::from_millis(200),
             failover_lease_wait: Duration::from_millis(600),
             heal_grace: Duration::from_secs(30),
+            non_ha_failover_after: None,
             apg: None,
             tls: None,
             object_store: None,
@@ -1238,6 +1244,10 @@ impl Controller {
                     }
                     _ => {}
                 }
+            } else if v.value.state == ShardState::Active
+                && self.plan_non_ha_failover(st, v, &route_key, &mut placer, plan)
+            {
+                continue;
             }
             let mut s = v.value.clone();
             s.default_ttl_sec = tr.default_ttl_sec;
@@ -1630,6 +1640,75 @@ impl Controller {
             Err(why) => {
                 tracing::debug!(table = %s.table_name, shard = s.shard_id, %dead, %why,
                     "healing: no replacement for a backup on a down node");
+                false
+            }
+        }
+    }
+
+    /// Opt-in Non-HA failover ([`ControllerConfig::non_ha_failover_after`]):
+    /// a shard whose owner's node has been down that long moves to another
+    /// node, as a forced drain would (`MOVING` at epoch + 1; the new owner
+    /// opens from S3 and fences the old one there).
+    fn plan_non_ha_failover<'a>(
+        &'a self,
+        st: &ClusterState,
+        v: &Versioned<ShardRecord>,
+        route_key: &str,
+        placer: &mut Option<Placer<'a>>,
+        plan: &mut Plan,
+    ) -> bool {
+        let Some(after) = self.cfg.non_ha_failover_after else {
+            return false;
+        };
+        let s = &v.value;
+        if st.is_alive(&s.primary_node_id) || plan.touched.contains(&v.key) {
+            return false;
+        }
+        let k = (s.table_id.clone(), s.shard_id, s.primary_node_id.clone());
+        plan.down.insert(k.clone());
+        let since = *self
+            .down_since
+            .lock()
+            .unwrap()
+            .entry(k)
+            .or_insert_with(Instant::now);
+        if since.elapsed() < after {
+            return false;
+        }
+        let placer = placer.get_or_insert_with(|| {
+            Placer::new(
+                st.node_loads(),
+                Isolation::Shared,
+                &self.cfg.policy,
+                HashMap::new(),
+            )
+        });
+        let tier = st
+            .tenants
+            .get(&s.tenant_id)
+            .map(|t| t.tier)
+            .unwrap_or_default();
+        placer.retarget(
+            Isolation::for_tenant(&s.tenant_id, tier),
+            st.table_shares(&s.table_id),
+        );
+        match move_off(st, placer, s, &s.primary_node_id) {
+            Ok(moved) => {
+                tracing::warn!(table = %s.table_name, shard = s.shard_id, from = %s.primary_node_id,
+                    to = %moved.primary_node_id, epoch = moved.epoch,
+                    "Non-HA failover: the owner's node is down; reopening from S3 (unflushed writes are lost)");
+                let route = route_for(&moved, st.grpc_addr(&moved.primary_node_id));
+                plan.push(
+                    Unit::default()
+                        .unchanged(v)
+                        .put(&v.key, &moved)
+                        .put(route_key, &route),
+                );
+                true
+            }
+            Err(why) => {
+                tracing::debug!(table = %s.table_name, shard = s.shard_id, %why,
+                    "Non-HA failover: nowhere to move the shard");
                 false
             }
         }

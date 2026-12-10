@@ -102,6 +102,11 @@ struct Args {
     /// The proxies' APG_SECRET_KEY (32 bytes, base64), to seal the key with.
     #[arg(long, env = "APG_SECRET_KEY", hide_env_values = true)]
     apg_secret_key: Option<String>,
+    /// Opt-in: reopen a Non-HA shard from S3 on another node once its
+    /// owner's node has been down this long (0: off). Writes it had not
+    /// flushed to S3 are lost.
+    #[arg(long, env = "CT_NON_HA_FAILOVER_SEC", default_value_t = 0)]
+    non_ha_failover_sec: u64,
     #[command(flatten)]
     obs: cheaptable_obs::ObsArgs,
 }
@@ -190,6 +195,8 @@ async fn main() -> anyhow::Result<()> {
         cheaptable_net::url(&advertise, tls.as_deref()),
     );
     cfg.tls = tls;
+    cfg.non_ha_failover_after =
+        (args.non_ha_failover_sec > 0).then(|| Duration::from_secs(args.non_ha_failover_sec));
     cfg.object_store = object_store(&args)?;
     cfg.create_timeout = Duration::from_millis(args.create_timeout_ms);
     cfg.election_ttl = Duration::from_secs(args.election_ttl_sec);
