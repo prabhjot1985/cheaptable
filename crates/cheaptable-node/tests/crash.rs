@@ -202,6 +202,12 @@ async fn run_and_kill(env: &Env, tag: &str, kill_after: Duration) -> Acked {
         Arc::clone(&acked),
         no_stop(),
     ));
+    // Count from the first ack: a cold start (CI) can take longer than
+    // `kill_after` by itself.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while acked.lock().unwrap().singles.is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     tokio::time::sleep(kill_after).await;
     sigkill(&mut child);
     w.await.unwrap();

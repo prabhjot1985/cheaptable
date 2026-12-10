@@ -151,9 +151,8 @@ services:
   # ---- the public edge: valkv-apg in etcd mode (spec §7) ----
   apg:
     profiles: [cluster]
-    # Needs etcd mode (valkv-apg#17, 0.1.5+). Partition keys needing percent-encoding
-    # also need the later path_segment decoding fix: set APG_IMAGE to a newer build.
-    image: ${APG_IMAGE:-docker.io/valkvlabs/valkv-apg:0.1.5}
+    # Needs etcd mode (valkv-apg#17) and percent-decoded path_segment keys (#19): 0.1.6+.
+    image: ${APG_IMAGE:-docker.io/valkvlabs/valkv-apg:0.1.6}
     environment:
       APG_CONFIG_SOURCE: etcd
       APG_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379

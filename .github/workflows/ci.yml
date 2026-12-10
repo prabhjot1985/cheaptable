@@ -53,8 +53,7 @@ jobs:
 
   proxy:
     # tests/integration/tests/proxy.rs against a real valkv-apg in etcd mode.
-    # Pinned to the commit with the percent-decoded path_segment fix (branch
-    # partition-key-decoding) until a release includes it.
+    # A release with etcd mode (#17) and percent-decoded path_segment keys (#19).
     runs-on: ubuntu-latest
     services:
       etcd:
@@ -65,7 +64,7 @@ jobs:
           ETCD_ADVERTISE_CLIENT_URLS: http://127.0.0.1:2379
     env:
       CT_TEST_ETCD_ENDPOINTS: http://127.0.0.1:2379
-      APG_REF: 957ccfadd775d52e967c2ecadcacee9554b8845f
+      APG_REF: v0.1.6
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -82,7 +81,7 @@ jobs:
           workspaces: |
             . -> target
             valkv-apg -> target
-      - run: cargo build --manifest-path valkv-apg/Cargo.toml -p valkv-apg --bin valkv-apg
+      - run: cargo build --manifest-path valkv-apg/Cargo.toml -p apg-proxy --bin valkv-apg
       - run: cargo test -p cheaptable-integration-tests --test proxy
         env:
           CT_TEST_APG_BIN: ${{ github.workspace }}/valkv-apg/target/debug/valkv-apg

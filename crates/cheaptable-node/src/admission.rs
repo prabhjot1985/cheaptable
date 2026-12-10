@@ -228,15 +228,13 @@ mod tests {
         assert!(b <= 2, "b let in at {b}: {order:?}");
     }
 
-    /// The exit criterion in miniature: a tenant flooding the node does not
-    /// raise another tenant's p99 beyond a couple of service times.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_flood_does_not_raise_another_tenants_p99() {
+    /// The quiet tenant's p99 over 50 requests, with 64 noisy flooders or none.
+    async fn quiet_p99(flooders: usize) -> Duration {
         const SERVICE: Duration = Duration::from_millis(4);
         let a = Admission::new(4);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut flood = vec![];
-        for _ in 0..64 {
+        for _ in 0..flooders {
             let (a, stop) = (Arc::clone(&a), Arc::clone(&stop));
             flood.push(tokio::spawn(async move {
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
@@ -259,10 +257,22 @@ mod tests {
         for f in flood {
             f.await.unwrap();
         }
-        lat.sort();
-        let p99 = lat[lat.len() * 99 / 100];
-        // FIFO would put each request behind ~60 others: ~16 service times.
-        assert!(p99 < SERVICE * 4, "quiet p99 {p99:?}");
         assert_eq!(a.load(), (0, 0));
+        lat.sort();
+        lat[lat.len() * 99 / 100]
+    }
+
+    /// The exit criterion in miniature: a tenant flooding the node does not
+    /// raise another tenant's p99 beyond a few service times. The service time
+    /// is measured (timers are coarse on some CI machines), not assumed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_flood_does_not_raise_another_tenants_p99() {
+        let alone = quiet_p99(0).await;
+        let flooded = quiet_p99(64).await;
+        // FIFO would put each request behind ~60 others: ~16 service times.
+        assert!(
+            flooded < alone * 6,
+            "quiet p99 {flooded:?} under a flood, {alone:?} alone"
+        );
     }
 }
