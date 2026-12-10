@@ -87,6 +87,8 @@ service TenantAdmin {
   rpc CreateApiKey(CreateApiKeyRequest) returns (CreateApiKeyResponse);
   rpc RevokeApiKey(RevokeApiKeyRequest) returns (RevokeApiKeyResponse);
   rpc ListApiKeys(ListApiKeysRequest) returns (ListApiKeysResponse);
+  // Tables, shards and stored bytes against the tenant's quotas.
+  rpc GetTenantUsage(GetTenantUsageRequest) returns (TenantUsage);
 }
 
 enum TenantTier {
@@ -200,6 +202,30 @@ message RevokeApiKeyRequest { string tenant_id = 1; string key_id = 2; }
 message RevokeApiKeyResponse {}
 message ListApiKeysRequest { string tenant_id = 1; }
 message ListApiKeysResponse { repeated ApiKey keys = 1; }
+
+message GetTenantUsageRequest { string tenant_id = 1; }
+message TableUsage {
+  string table_name = 1;
+  string table_id = 2;
+  string status = 3;
+  uint32 shard_count = 4;
+  // Live SSTs in S3 (from each shard's manifest); not the WAL, nor what the
+  // garbage collector has yet to delete. Unset when not measured.
+  optional uint64 stored_bytes = 5;
+  uint32 l0_ssts = 6;
+}
+message TenantUsage {
+  string tenant_id = 1;
+  // In effect: the tenant's own, else the controller's defaults.
+  TenantQuotas quotas = 2;
+  uint32 tables = 3;
+  uint32 shards = 4;
+  // Sum over tables; unset when the controller has no object store
+  // (--s3-bucket / --object-store-dir) or a shard could not be read.
+  optional uint64 stored_bytes = 5;
+  repeated TableUsage table_usage = 6;
+  uint32 api_keys = 7;
+}
 
 // ---- D. Cluster operations (spec §5.2.D; operator only) ----
 service ClusterAdmin {

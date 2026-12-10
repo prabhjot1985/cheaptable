@@ -311,6 +311,14 @@ impl TenantAdmin for ControlService {
             keys: keys.iter().map(api_key_pb).collect(),
         }))
     }
+
+    async fn get_tenant_usage(
+        &self,
+        req: Request<pb::GetTenantUsageRequest>,
+    ) -> Result<Response<pb::TenantUsage>, Status> {
+        let r = self.c.tenant_usage(&req.get_ref().tenant_id).await;
+        Ok(Response::new(self.or_status(r).await?))
+    }
 }
 
 #[tonic::async_trait]

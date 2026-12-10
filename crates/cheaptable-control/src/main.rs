@@ -73,8 +73,43 @@ struct Args {
     /// apg `certificate` resource id the proxy presents to nodes (mTLS).
     #[arg(long, env = "CT_APG_CLIENT_CERT")]
     apg_client_cert: Option<String>,
+    /// The cluster's bucket: read for GetTenantUsage (shard manifests).
+    #[arg(long, env = "CT_S3_BUCKET")]
+    s3_bucket: Option<String>,
+    #[arg(long, env = "CT_S3_REGION")]
+    s3_region: Option<String>,
+    #[arg(long, env = "CT_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+    /// Local directory instead of S3 (dev/tests only).
+    #[arg(long, env = "CT_OBJECT_STORE_DIR", conflicts_with = "s3_bucket")]
+    object_store_dir: Option<std::path::PathBuf>,
     #[command(flatten)]
     obs: cheaptable_obs::ObsArgs,
+}
+
+fn object_store(
+    args: &Args,
+) -> anyhow::Result<Option<std::sync::Arc<dyn slatedb::object_store::ObjectStore>>> {
+    if let Some(dir) = &args.object_store_dir {
+        std::fs::create_dir_all(dir)?;
+        return Ok(Some(std::sync::Arc::new(
+            slatedb::object_store::local::LocalFileSystem::new_with_prefix(dir)?,
+        )));
+    }
+    let Some(bucket) = args.s3_bucket.clone() else {
+        return Ok(None);
+    };
+    Ok(Some(cheaptable_storage::s3_object_store(
+        &cheaptable_storage::S3Config {
+            bucket,
+            region: args.s3_region.clone(),
+            endpoint: args.s3_endpoint.clone(),
+            allow_http: args
+                .s3_endpoint
+                .as_deref()
+                .is_some_and(|e| e.starts_with("http://")),
+        },
+    )?))
 }
 
 async fn shutdown_signal() {
@@ -114,6 +149,7 @@ async fn main() -> anyhow::Result<()> {
         cheaptable_net::url(&advertise, tls.as_deref()),
     );
     cfg.tls = tls;
+    cfg.object_store = object_store(&args)?;
     cfg.create_timeout = Duration::from_millis(args.create_timeout_ms);
     cfg.election_ttl = Duration::from_secs(args.election_ttl_sec);
     cfg.default_quotas.max_tables = args.default_max_tables;

@@ -472,3 +472,76 @@ async fn dedicated_tenants_get_their_own_nodes() {
     assert_eq!(r.get("pk", "row").await.unwrap(), Some(1));
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenant_usage_counts_tables_shards_and_stored_bytes() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = Cluster::new(etcd).await;
+    c.start_controller("ctl-1").await;
+    c.start_nodes(&AZS, 1).await;
+    c.put_tenant(&TenantRecord {
+        tenant_id: "acme".into(),
+        tier: TenantTier::Shared,
+        quotas: Quotas {
+            max_tables: Some(3),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await;
+    let table_id = c
+        .admin()
+        .await
+        .create_table(create_req(
+            "acme",
+            "orders",
+            DurabilityMode::NonHaSingleNode,
+            2,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .table_id;
+    let mut tenants = c.tenant_admin().await;
+    let req = || pb::GetTenantUsageRequest {
+        tenant_id: "acme".into(),
+    };
+
+    // Nothing flushed yet.
+    let u = tenants.get_tenant_usage(req()).await.unwrap().into_inner();
+    assert_eq!((u.tables, u.shards), (1, 2), "{u:?}");
+    assert_eq!(u.quotas.as_ref().unwrap().max_tables, Some(3));
+    assert_eq!(u.stored_bytes, Some(0), "{u:?}");
+
+    let r = Router::new(&c, "acme", "orders");
+    for i in 0..200 {
+        r.upsert(&format!("pk{i}"), "row", i).await.unwrap();
+    }
+    for s in c.shards(&table_id).await {
+        let node = &c.nodes[&s.primary_node_id].node;
+        node.shard(&table_id, s.shard_id)
+            .unwrap()
+            .flush()
+            .await
+            .unwrap();
+    }
+    let u = tenants.get_tenant_usage(req()).await.unwrap().into_inner();
+    let stored = u.stored_bytes.unwrap();
+    assert!(stored > 1000, "{u:?}");
+    let t = &u.table_usage[0];
+    assert_eq!(
+        (t.table_name.as_str(), t.status.as_str()),
+        ("orders", "ACTIVE")
+    );
+    assert_eq!(t.stored_bytes, Some(stored));
+    assert!(t.l0_ssts >= 2, "{t:?}");
+
+    let e = tenants
+        .get_tenant_usage(pb::GetTenantUsageRequest {
+            tenant_id: "nobody".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::NotFound);
+    c.shutdown().await;
+}

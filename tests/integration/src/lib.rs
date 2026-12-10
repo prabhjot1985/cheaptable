@@ -178,6 +178,9 @@ impl Cluster {
             &cheaptable_net::url(&addr.to_string(), self.tls.as_deref()),
         );
         cfg.tls = self.tls.clone();
+        if cfg.object_store.is_none() {
+            cfg.object_store = Some(Arc::clone(&self.os));
+        }
         let handle = ControllerHandle::spawn(Controller::new(meta, cfg));
         let (tx, rx) = oneshot::channel();
         let c = Arc::clone(&handle.controller);

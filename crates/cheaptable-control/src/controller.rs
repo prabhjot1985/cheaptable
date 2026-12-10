@@ -97,6 +97,9 @@ pub struct ControllerConfig {
     pub apg: Option<crate::apg::ApgConfig>,
     /// Mutual TLS on the listener and to nodes; plain text when unset.
     pub tls: Option<Arc<cheaptable_net::InternalTls>>,
+    /// The cluster's bucket, for `GetTenantUsage` (shard manifests) and
+    /// backups. Without it those report no stored bytes / are unavailable.
+    pub object_store: Option<Arc<dyn slatedb::object_store::ObjectStore>>,
 }
 
 impl ControllerConfig {
@@ -118,6 +121,7 @@ impl ControllerConfig {
             heal_grace: Duration::from_secs(30),
             apg: None,
             tls: None,
+            object_store: None,
         }
     }
 }

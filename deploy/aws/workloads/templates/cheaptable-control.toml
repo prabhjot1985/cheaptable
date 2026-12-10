@@ -39,6 +39,9 @@ CT_ETCD_ENDPOINTS = "{{ETCD_ENDPOINTS}}"
 CT_LISTEN         = "0.0.0.0:7300"
 CT_ADVERTISE_ADDR = "${node.advertise_ip}:7300"
 RUST_LOG          = "{{RUST_LOG}}"
+# Shard manifests for GetTenantUsage; snapshots and restores.
+CT_S3_BUCKET      = "{{DATA_BUCKET}}"
+AWS_REGION        = "{{REGION}}"
 # Publish tenants, keys and shard maps for valkv-apg (etcd mode).
 CT_APG_PREFIX          = "{{APG_ETCD_PREFIX}}"
 CT_APG_BASE_DOMAIN     = "{{BASE_DOMAIN}}"

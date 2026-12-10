@@ -192,6 +192,10 @@ enum Cmd {
     ListApiKeys {
         tenant_id: String,
     },
+    /// Tables, shards and bytes stored in S3, against the quotas.
+    TenantUsage {
+        tenant_id: String,
+    },
     CreateTable {
         #[arg(long)]
         tenant: String,
@@ -521,6 +525,36 @@ async fn main() -> anyhow::Result<()> {
                     k.created_at_ms,
                     k.expires_at_ms,
                     k.description
+                );
+            }
+        }
+        Cmd::TenantUsage { tenant_id } => {
+            let u = TenantAdminClient::new(channel(ep).await?)
+                .get_tenant_usage(pb::GetTenantUsageRequest { tenant_id })
+                .await
+                .map_err(status_err)?
+                .into_inner();
+            let q = u.quotas.unwrap_or_default();
+            let limit = |v: Option<u32>| v.map_or("-".to_owned(), |v| v.to_string());
+            let bytes = |v: Option<u64>| v.map_or("?".to_owned(), |v| v.to_string());
+            println!(
+                "{}  tables={}/{}  shards={}/{}  stored_bytes={}  api_keys={}",
+                u.tenant_id,
+                u.tables,
+                limit(q.max_tables),
+                u.shards,
+                limit(q.max_shards),
+                bytes(u.stored_bytes),
+                u.api_keys
+            );
+            for t in u.table_usage {
+                println!(
+                    "  {:<24} {:<10} shards={:<3} stored_bytes={} l0_ssts={}",
+                    t.table_name,
+                    t.status,
+                    t.shard_count,
+                    bytes(t.stored_bytes),
+                    t.l0_ssts
                 );
             }
         }

@@ -369,3 +369,31 @@ mod tests {
         assert_eq!(filter(true, None).decide(&garbage), Keep);
     }
 }
+
+/// What a shard holds in S3, from its latest manifest.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShardStorage {
+    /// Live SSTs (L0 plus sorted runs), estimated from their index offsets.
+    /// Excludes the WAL and objects the garbage collector has yet to delete.
+    pub sst_bytes: u64,
+    pub l0_ssts: u32,
+    pub sorted_runs: u32,
+}
+
+/// Reads the shard's manifest; `None` when the shard was never opened.
+pub async fn shard_storage(
+    object_store: Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<Option<ShardStorage>> {
+    let admin = AdminBuilder::new(prefix.trim_end_matches('/').to_owned(), object_store).build();
+    let Some(m) = admin.read_manifest(None).await? else {
+        return Ok(None);
+    };
+    let l0: u64 = m.l0().iter().map(|s| s.estimate_size()).sum();
+    let runs: u64 = m.compacted().iter().map(|r| r.estimate_size()).sum();
+    Ok(Some(ShardStorage {
+        sst_bytes: l0 + runs,
+        l0_ssts: m.l0().len() as u32,
+        sorted_runs: m.compacted().len() as u32,
+    }))
+}

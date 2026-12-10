@@ -16,7 +16,9 @@ pub mod store;
 
 pub use batch::{decode_batch, encode_batch};
 pub use cache::{CacheConfig, DiskCacheConfig, S3Config, build_db_cache, s3_object_store};
-pub use compaction::{MaintenanceConfig, TtlPurge, run_shard_maintenance};
+pub use compaction::{
+    MaintenanceConfig, ShardStorage, TtlPurge, run_shard_maintenance, shard_storage,
+};
 pub use error::{Result, StorageError};
 pub use merge::CheapTableMergeOperator;
 pub use store::{Mutation, Page, Position, ShardState, ShardStore, ShardStoreConfig};

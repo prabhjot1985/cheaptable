@@ -69,8 +69,34 @@ fn check_tenant_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn quotas_pb(q: &Quotas) -> pb::TenantQuotas {
+    pb::TenantQuotas {
+        max_tables: q.max_tables,
+        max_shards: q.max_shards,
+        max_wcu: q.max_wcu,
+        max_rcu: q.max_rcu,
+        max_bytes_per_sec: q.max_bytes_per_sec,
+        max_concurrent_inflight: q.max_concurrent_inflight,
+        max_memtable_bytes: q.max_memtable_bytes,
+        max_cache_bytes: q.max_cache_bytes,
+    }
+}
+
+/// The tenant's quotas, each one falling back to the default.
+fn effective(q: &Quotas, d: &Quotas) -> Quotas {
+    Quotas {
+        max_tables: q.max_tables.or(d.max_tables),
+        max_shards: q.max_shards.or(d.max_shards),
+        max_wcu: q.max_wcu.or(d.max_wcu),
+        max_rcu: q.max_rcu.or(d.max_rcu),
+        max_bytes_per_sec: q.max_bytes_per_sec.or(d.max_bytes_per_sec),
+        max_concurrent_inflight: q.max_concurrent_inflight.or(d.max_concurrent_inflight),
+        max_memtable_bytes: q.max_memtable_bytes.or(d.max_memtable_bytes),
+        max_cache_bytes: q.max_cache_bytes.or(d.max_cache_bytes),
+    }
+}
+
 pub fn tenant_pb(t: &TenantRecord, endpoint_host: String) -> pb::Tenant {
-    let q = &t.quotas;
     pb::Tenant {
         tenant_id: t.tenant_id.clone(),
         tier: match t.tier {
@@ -81,16 +107,7 @@ pub fn tenant_pb(t: &TenantRecord, endpoint_host: String) -> pb::Tenant {
             TenantStatus::Active => pb::TenantStatus::Active,
             TenantStatus::Suspended => pb::TenantStatus::Suspended,
         } as i32,
-        quotas: Some(pb::TenantQuotas {
-            max_tables: q.max_tables,
-            max_shards: q.max_shards,
-            max_wcu: q.max_wcu,
-            max_rcu: q.max_rcu,
-            max_bytes_per_sec: q.max_bytes_per_sec,
-            max_concurrent_inflight: q.max_concurrent_inflight,
-            max_memtable_bytes: q.max_memtable_bytes,
-            max_cache_bytes: q.max_cache_bytes,
-        }),
+        quotas: Some(quotas_pb(&t.quotas)),
         kms_key_arn: t.kms_key_arn.clone().unwrap_or_default(),
         jwt: t.jwt.as_ref().map(|j| pb::JwtConfig {
             issuer: j.issuer.clone(),
@@ -364,6 +381,76 @@ impl Controller {
         tracing::info!(tenant = %tenant_id, %key_id, "API key revoked");
         self.kick_apg();
         Ok(())
+    }
+
+    /// `GetTenantUsage`: tables, shards and (with an object store) the bytes
+    /// of live SSTs in each shard's manifest.
+    pub async fn tenant_usage(&self, tenant_id: &str) -> Result<pb::TenantUsage> {
+        let keys = self.meta().keys();
+        let record = self
+            .meta()
+            .get::<TenantRecord>(&keys.tenant(tenant_id))
+            .await?
+            .map(|v| v.value);
+        let tables: Vec<TableRecord> = self
+            .meta()
+            .list::<TableRecord>(&keys.tenant_tables(tenant_id))
+            .await?
+            .into_iter()
+            .map(|v| v.value)
+            .collect();
+        if record.is_none() && tables.is_empty() {
+            return Err(ControlError::TenantNotFound(tenant_id.to_owned()));
+        }
+        let quotas = effective(
+            &record.map(|t| t.quotas).unwrap_or_default(),
+            &self.config().default_quotas,
+        );
+        let store = self.config().object_store.clone();
+        let mut out = pb::TenantUsage {
+            tenant_id: tenant_id.to_owned(),
+            quotas: Some(quotas_pb(&quotas)),
+            tables: tables.len() as u32,
+            shards: tables.iter().map(|t| t.shard_count).sum(),
+            stored_bytes: store.as_ref().map(|_| 0),
+            api_keys: self.list_api_keys(tenant_id).await?.len() as u32,
+            ..Default::default()
+        };
+        for t in &tables {
+            let mut u = pb::TableUsage {
+                table_name: t.table_name.clone(),
+                table_id: t.table_id.clone(),
+                status: format!("{:?}", t.status).to_uppercase(),
+                shard_count: t.shard_count,
+                ..Default::default()
+            };
+            if let Some(store) = &store {
+                let reads = (0..t.shard_count).map(|s| {
+                    let prefix = cheaptable_storage::shard_prefix(tenant_id, &t.table_id, s);
+                    let store = std::sync::Arc::clone(store);
+                    async move { cheaptable_storage::shard_storage(store, &prefix).await }
+                });
+                let mut bytes = Some(0u64);
+                for r in futures::future::join_all(reads).await {
+                    match r {
+                        Ok(Some(s)) => {
+                            bytes = bytes.map(|b| b + s.sst_bytes);
+                            u.l0_ssts += s.l0_ssts;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            tracing::warn!(tenant = %tenant_id, table = %t.table_name,
+                                error = %e, "cannot read a shard manifest");
+                            bytes = None;
+                        }
+                    }
+                }
+                u.stored_bytes = bytes;
+                out.stored_bytes = out.stored_bytes.zip(bytes).map(|(a, b)| a + b);
+            }
+            out.table_usage.push(u);
+        }
+        Ok(out)
     }
 
     pub async fn list_api_keys(&self, tenant_id: &str) -> Result<Vec<ApiKeyRecord>> {

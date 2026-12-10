@@ -75,9 +75,33 @@ services:
       CT_APG_PREFIX: /cheaptable/apg/v1/
       CT_APG_BASE_DOMAIN: ct.localhost
       CT_APG_BASE_DOMAIN_TLS: none
+      # Shard manifests for GetTenantUsage; snapshots and restores.
+      CT_S3_BUCKET: cheaptable
+      CT_S3_REGION: us-east-1
+      CT_S3_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
       RUST_LOG: info
     ports: ["7300:7300"]
-    depends_on: [etcd-1, etcd-2, etcd-3]
+    depends_on: [etcd-1, etcd-2, etcd-3, localstack]
+
+  # Remote compaction, TTL purge and deleted-table GC (spec FR-3.5). The nodes
+  # run with CT_REMOTE_COMPACTION=true, so this is their only compactor.
+  compactor:
+    profiles: [cluster]
+    build: { context: ../.., args: { BIN: cheaptable-compactor } }
+    image: cheaptable-compactor:dev
+    environment:
+      CT_COMPACTOR_ID: compactor-1
+      CT_ETCD_ENDPOINTS: http://etcd-1:2379,http://etcd-2:2379,http://etcd-3:2379
+      CT_S3_BUCKET: cheaptable
+      CT_S3_REGION: us-east-1
+      CT_S3_ENDPOINT: http://localstack:4566
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      RUST_LOG: info
+    ports: ["7500:7500"]
+    depends_on: [etcd-1, etcd-2, etcd-3, localstack]
 
   node-1: &node
     profiles: [cluster]
@@ -92,6 +116,8 @@ services:
       CT_ADVERTISE_ADDR: node-1:7400
       CT_WAL_ADVERTISE_ADDR: node-1:7400
       CT_WAL_DIR: /wal
+      # Compaction and S3 GC run in the compactor service.
+      CT_REMOTE_COMPACTION: "true"
       CT_S3_BUCKET: cheaptable
       CT_S3_REGION: us-east-1
       CT_S3_ENDPOINT: http://localstack:4566
