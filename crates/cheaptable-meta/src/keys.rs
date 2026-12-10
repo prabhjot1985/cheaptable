@@ -15,6 +15,8 @@
 //! | `routing/<tenant_id>/<table_name>/<shard_id>` | [`RoutingEntry`](crate::RoutingEntry) | none |
 //! | `reports/<node_id>/<table_id>/<shard_id>` | [`ShardReport`](crate::ShardReport) | node lease |
 //! | `gc/<table_id>` | [`GcRecord`](crate::GcRecord) | none |
+//! | `compactors/shards/<table_id>/<shard_id>` | [`CompactorClaim`](crate::CompactorClaim) | compactor lease |
+//! | `compactors/gc/<table_id>` | [`CompactorClaim`](crate::CompactorClaim) | compactor lease |
 //!
 //! Every prefix helper ends in `/`, so a prefix scan for table `a` never matches `ab`.
 
@@ -133,6 +135,18 @@ impl Keys {
         format!("{}/gc/{table_id}", self.root)
     }
 
+    /// Which `cheaptable-compactor` maintains which shard, and which one
+    /// deletes which table's S3 prefix.
+    pub fn compactors(&self) -> String {
+        format!("{}/compactors/", self.root)
+    }
+    pub fn compactor_shard(&self, table_id: &str, shard_id: u32) -> String {
+        format!("{}/compactors/shards/{table_id}/{shard_id}", self.root)
+    }
+    pub fn compactor_gc(&self, table_id: &str) -> String {
+        format!("{}/compactors/gc/{table_id}", self.root)
+    }
+
     /// Post-MVP (M6); the keyspace stays empty until then.
     pub fn backup(&self, tenant_id: &str, table_id: &str, backup_id: &str) -> String {
         format!("{}/backups/{tenant_id}/{table_id}/{backup_id}", self.root)
@@ -154,6 +168,7 @@ impl Keys {
             "reports" => KeyKind::Report,
             "gc" => KeyKind::Gc,
             "backups" => KeyKind::Backup,
+            "compactors" => KeyKind::Compactor,
             _ => return None,
         })
     }
@@ -172,6 +187,7 @@ pub enum KeyKind {
     Report,
     Gc,
     Backup,
+    Compactor,
 }
 
 /// Whether `s` can be one path segment of a key (ids, names).
@@ -212,6 +228,11 @@ mod tests {
             k.kind("/cheaptable/v1/control/leader/694d"),
             Some(KeyKind::Leader)
         );
+        assert_eq!(
+            k.compactor_shard("tid", 2),
+            "/cheaptable/v1/compactors/shards/tid/2"
+        );
+        assert_eq!(k.kind(&k.compactor_gc("tid")), Some(KeyKind::Compactor));
         assert_eq!(k.kind("/other/v1/nodes/n"), None);
         assert_eq!(k.kind("/cheaptable/v1/nodes"), None);
     }

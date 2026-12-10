@@ -11,6 +11,8 @@ cheaptable-core.workspace = true
 slatedb.workspace = true
 foyer.workspace = true
 futures.workspace = true
+async-trait.workspace = true
+tokio-util.workspace = true
 bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -19,3 +21,4 @@ xxhash-rust.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+slatedb.workspace = true

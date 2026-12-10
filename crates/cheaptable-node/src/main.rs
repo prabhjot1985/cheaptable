@@ -88,6 +88,10 @@ struct Args {
     memtable_flush_mb: usize,
     #[arg(long, env = "CT_IDLE_PARK_AFTER_SEC", default_value_t = 300)]
     idle_park_after_sec: u64,
+    /// Leave compaction and S3 garbage collection to `cheaptable-compactor`
+    /// workers instead of running them in-process (FR-3.5).
+    #[arg(long, env = "CT_REMOTE_COMPACTION")]
+    remote_compaction: bool,
     /// Data-plane requests running at once; more queue per tenant and are
     /// let in fairly (weighted fair queueing).
     #[arg(long, env = "CT_MAX_INFLIGHT", default_value_t = 512)]
@@ -175,6 +179,7 @@ async fn main() -> anyhow::Result<()> {
     opts.store_config.memtable_flush_age = Duration::from_millis(args.memtable_flush_age_ms);
     opts.store_config.memtable_flush_bytes = args.memtable_flush_mb * 1024 * 1024;
     opts.store_config.idle_park_after = Duration::from_secs(args.idle_park_after_sec);
+    opts.store_config.embedded_compaction = !args.remote_compaction;
     opts.max_inflight = args.max_inflight;
     opts.tls = args.tls.load().context("internal TLS")?;
     opts.route_wait = Duration::from_millis(args.route_wait_ms);

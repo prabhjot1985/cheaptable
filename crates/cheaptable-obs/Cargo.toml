@@ -1,0 +1,26 @@
+[package]
+name = "cheaptable-obs"
+description = "Observability: Prometheus metrics, OpenTelemetry trace propagation, audit log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+prometheus.workspace = true
+slatedb-common.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tracing-opentelemetry.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+http.workspace = true
+tonic.workspace = true
+axum.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }

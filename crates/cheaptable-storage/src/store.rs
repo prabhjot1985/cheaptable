@@ -16,7 +16,7 @@
 //! Enforced lazily on reads: expired entities are filtered out. SlateDB's own TTL is
 //! deliberately *not* used: a later merge operand may extend an entity's
 //! `expires_at`, so SlateDB dropping the base on its own clock would change merge
-//! results. Physical purge belongs to a compaction filter (M5).
+//! results. Compaction purges expired entities physically ([`crate::compaction`]).
 //!
 //! # Parking
 //! An idle shard's `Db` is closed (flushing its MemTable to S3) by
@@ -47,11 +47,12 @@ use slatedb::config::{DurabilityLevel, ReadOptions, Settings, WriteOptions};
 use slatedb::db_cache::DbCache;
 use slatedb::object_store::path::Path as ObjectPath;
 use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
-use slatedb::{Db, WriteBatch};
+use slatedb::{CompactorBuilder, Db, WriteBatch};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use tokio::task::JoinHandle;
 
 use crate::cache::cache_id;
+use crate::compaction::TtlPurge;
 use crate::merge::CheapTableMergeOperator;
 use crate::{Result, StorageError};
 
@@ -131,9 +132,11 @@ pub struct ShardStoreConfig {
     pub manifest_poll_interval: Duration,
     /// Unflushed bytes before SlateDB applies write backpressure.
     pub max_unflushed_bytes: usize,
-    /// Run SlateDB's compactor in-process. M1 has no remote `CompactionWorker`
-    /// yet (M5), so this defaults to `true`.
+    /// Run SlateDB's compactor and garbage collector in-process (the default).
+    /// `false` leaves both to a `cheaptable-compactor` (FR-3.5).
     pub embedded_compaction: bool,
+    /// TTL purge during embedded compaction.
+    pub ttl_purge: TtlPurge,
 }
 
 impl Default for ShardStoreConfig {
@@ -145,6 +148,7 @@ impl Default for ShardStoreConfig {
             manifest_poll_interval: Duration::from_secs(1),
             max_unflushed_bytes: 256 * 1024 * 1024,
             embedded_compaction: true,
+            ttl_purge: TtlPurge::default(),
         }
     }
 }
@@ -600,13 +604,22 @@ impl ShardStore {
             max_unflushed_bytes: self.config.max_unflushed_bytes,
             ..Settings::default()
         };
+        // The compactor comes from the builder below (with the TTL purge
+        // filter), or from a remote compactor.
+        let compactor_options = settings.compactor_options.take();
         if !self.config.embedded_compaction {
-            settings.compactor_options = None;
+            settings.garbage_collector_options = None;
         }
         let path = self.prefix.trim_end_matches('/').to_owned();
-        let mut b = Db::builder(path, Arc::clone(&self.object_store))
+        let mut b = Db::builder(path.clone(), Arc::clone(&self.object_store))
             .with_settings(settings)
             .with_merge_operator(Arc::new(CheapTableMergeOperator));
+        if self.config.embedded_compaction {
+            let compactor = CompactorBuilder::new(path, Arc::clone(&self.object_store))
+                .with_options(compactor_options.unwrap_or_default())
+                .with_compaction_filter_supplier(Arc::new(self.config.ttl_purge.clone()));
+            b = b.with_compactor_builder(compactor);
+        }
         if let Some(c) = &self.cache {
             b = b.with_db_cache(Arc::clone(c), cache_id(&self.prefix));
         }

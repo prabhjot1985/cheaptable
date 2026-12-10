@@ -202,8 +202,19 @@ pub fn plan(
             let merged = apply(current.cloned(), std::slice::from_ref(&operand))
                 .expect("merge onto a live base or an upsert always yields an entity");
             encode_value(&merged)?;
+            // Never an operand onto a live entity with a TTL: compaction may
+            // purge that base once it expired, and an older operand would then
+            // apply to nothing (cheaptable_storage::compaction, TTL purge).
+            let mutation = match current {
+                Some(c) if c.expires_at_ms != 0 => Mutation::Put {
+                    pk,
+                    rk,
+                    value: merged,
+                },
+                _ => Mutation::Merge { pk, rk, operand },
+            };
             Ok(Planned {
-                mutation: Mutation::Merge { pk, rk, operand },
+                mutation,
                 etag: Some(new_etag),
             })
         }
@@ -328,6 +339,22 @@ mod tests {
             get_exp(plan(op(UpsertMerge, &[]), None, 2, NOW, 500).unwrap()),
             Some(NOW + 500)
         );
+    }
+
+    #[test]
+    fn merge_onto_an_entity_with_a_ttl_writes_the_whole_entity() {
+        let mut c = cur(1);
+        c.expires_at_ms = NOW + 1_000;
+        let p = plan(op(WriteKind::Merge, &[("b", 2)]), Some(&c), 2, NOW, 0).unwrap();
+        let Mutation::Put { value, .. } = p.mutation else {
+            panic!("expected a put")
+        };
+        assert_eq!(value.expires_at_ms, NOW + 1_000);
+        assert_eq!(value.etag, 2);
+        assert_eq!(value.properties.len(), 2);
+        // Without a TTL (or without an entity) it stays an operand.
+        let p = plan(op(WriteKind::Merge, &[("b", 2)]), Some(&cur(1)), 2, NOW, 0).unwrap();
+        assert!(matches!(p.mutation, Mutation::Merge { .. }));
     }
 
     #[test]

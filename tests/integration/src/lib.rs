@@ -131,6 +131,8 @@ pub struct Cluster {
     pub tls: Option<Arc<InternalTls>>,
     /// The tenant the next started node is dedicated to (`DEDICATED` pool).
     pub dedicate_next: Option<String>,
+    /// Shard storage settings for nodes started from now on.
+    pub store_config: ShardStoreConfig,
 }
 
 impl Cluster {
@@ -151,6 +153,10 @@ impl Cluster {
             nodes: BTreeMap::new(),
             tls: None,
             dedicate_next: None,
+            store_config: ShardStoreConfig {
+                manifest_poll_interval: Duration::from_millis(100),
+                ..ShardStoreConfig::default()
+            },
             controller_config: Box::new(|id, endpoint| {
                 let mut c = ControllerConfig::new(id, endpoint);
                 c.create_timeout = Duration::from_secs(10);
@@ -287,10 +293,7 @@ impl Cluster {
                 sync_delay: sync_delay.clone(),
                 ..WalConfig::default()
             },
-            store_config: ShardStoreConfig {
-                manifest_poll_interval: Duration::from_millis(100),
-                ..ShardStoreConfig::default()
-            },
+            store_config: self.store_config.clone(),
             maintenance_interval: Duration::from_millis(200),
             // A write that cannot reach a backup fails fast.
             write_timeout: Duration::from_secs(3),

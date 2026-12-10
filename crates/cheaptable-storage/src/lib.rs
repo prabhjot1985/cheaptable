@@ -5,17 +5,18 @@
 //!   FR-3.1), WAL-ordered batch apply, lazy TTL reads, range queries, idle parking
 //! * [`merge`] – `CheapTableMergeOperator` wiring for SlateDB
 //! * [`cache`] – node-wide `FoyerCache` / hybrid RAM+NVMe cache (FR-3.6), S3 store
-//!
-//! TODO(M3): `EpochClaim` MANIFEST fencing on open (FR-3.3, FR-4.3).
+//! * [`compaction`] – TTL purge compaction filter, remote compactor + GC per shard (FR-3.5)
 
 pub mod batch;
 pub mod cache;
+pub mod compaction;
 mod error;
 pub mod merge;
 pub mod store;
 
 pub use batch::{decode_batch, encode_batch};
 pub use cache::{CacheConfig, DiskCacheConfig, S3Config, build_db_cache, s3_object_store};
+pub use compaction::{MaintenanceConfig, TtlPurge, run_shard_maintenance};
 pub use error::{Result, StorageError};
 pub use merge::CheapTableMergeOperator;
 pub use store::{Mutation, Page, Position, ShardState, ShardStore, ShardStoreConfig};

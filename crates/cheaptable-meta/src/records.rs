@@ -437,6 +437,14 @@ pub struct GcRecord {
     pub error: Option<String>,
 }
 
+/// `compactors/shards/<table_id>/<shard_id>` and `compactors/gc/<table_id>`,
+/// under the compactor's lease: the `cheaptable-compactor` working on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactorClaim {
+    pub compactor_id: String,
+    pub claimed_at_ms: i64,
+}
+
 pub fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
