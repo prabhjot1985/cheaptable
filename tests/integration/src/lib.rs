@@ -133,6 +133,8 @@ pub struct Cluster {
     pub dedicate_next: Option<String>,
     /// Shard storage settings for nodes started from now on.
     pub store_config: ShardStoreConfig,
+    /// `NodeOptions::max_inflight` for nodes started from now on.
+    pub node_max_inflight: Option<usize>,
 }
 
 impl Cluster {
@@ -157,6 +159,7 @@ impl Cluster {
                 manifest_poll_interval: Duration::from_millis(100),
                 ..ShardStoreConfig::default()
             },
+            node_max_inflight: None,
             controller_config: Box::new(|id, endpoint| {
                 let mut c = ControllerConfig::new(id, endpoint);
                 c.create_timeout = Duration::from_secs(10);
@@ -302,6 +305,10 @@ impl Cluster {
             write_timeout: Duration::from_secs(3),
             tls: self.tls.clone(),
             ..NodeOptions::new(&wal_root)
+        };
+        let opts = NodeOptions {
+            max_inflight: self.node_max_inflight.unwrap_or(opts.max_inflight),
+            ..opts
         };
         let node = Node::new(Arc::clone(&self.os), None, opts);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

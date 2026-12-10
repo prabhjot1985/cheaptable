@@ -804,3 +804,111 @@ async fn jwt_roles_from_the_tenants_identity_provider() {
     drop_prefix(&c, &prefix).await;
     c.shutdown().await;
 }
+
+fn p99(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[(v.len() * 99 / 100).min(v.len() - 1)]
+}
+
+/// Spec §8.3 end to end: a tenant flooding a node through the proxy queues
+/// behind its own backlog (start-time fair queueing on the node); a quiet
+/// tenant on the same node is let in at the next free slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn noisy_tenant_does_not_raise_a_quiet_tenants_latency() {
+    let Some(etcd) = etcd() else { return };
+    let Some(bin) = apg_bin() else { return };
+    let _serial = SERIAL.lock().await;
+    let (mut c, prefix) = apg_cluster(etcd.clone()).await;
+    // Few slots and slow syncs: the node, not the test, is the bottleneck.
+    c.node_max_inflight = Some(4);
+    c.start_nodes(&["az-a"], 1).await;
+    let node = c.nodes.keys().next().unwrap().clone();
+    let dir = tempfile::tempdir().unwrap();
+    let apg = Apg::start(&bin, &etcd, &prefix, "apg-1", &dir.path().join("apg"));
+    create_tenant(&c, "noisy", Default::default()).await;
+    create_tenant(&c, "quiet", Default::default()).await;
+    let noisy_key = api_key(&c, "noisy", pb::ApiKeyRole::TenantAdmin).await;
+    let quiet_key = api_key(&c, "quiet", pb::ApiKeyRole::TenantAdmin).await;
+    apg.wait_ready(Duration::from_secs(15)).await;
+    let noisy = Rest::new(&apg, "noisy", Some(&noisy_key));
+    let quiet = Rest::new(&apg, "quiet", Some(&quiet_key));
+    until("create noisy", StatusCode::CREATED, || {
+        noisy.create_table("t", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    until("create quiet", StatusCode::CREATED, || {
+        quiet.create_table("t", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    until("noisy route", StatusCode::OK, || {
+        noisy.upsert("t", "p", "r", 0)
+    })
+    .await;
+    until("quiet route", StatusCode::OK, || {
+        quiet.upsert("t", "p", "r", 0)
+    })
+    .await;
+    let sync = Duration::from_millis(10);
+    c.nodes[&node].sync_delay.set(sync);
+
+    async fn quiet_run(quiet: &Rest, n: usize) -> Vec<Duration> {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = Instant::now();
+            let r = quiet.upsert("t", "p", &format!("r{i}"), i as i64).await;
+            assert_eq!(r.status(), StatusCode::OK);
+            out.push(t.elapsed());
+        }
+        out
+    }
+    let alone = p99(quiet_run(&quiet, 50).await);
+
+    // 64 writers flood the same node.
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noisy_lat = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut flood = vec![];
+    for w in 0..64 {
+        let r = Rest::new(&apg, "noisy", Some(&noisy_key));
+        let (stop, lat) = (stop.clone(), noisy_lat.clone());
+        flood.push(tokio::spawn(async move {
+            let mut i = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let t = Instant::now();
+                let s = r
+                    .upsert("t", &format!("w{w}"), &format!("r{i}"), i)
+                    .await
+                    .status();
+                if s == StatusCode::OK {
+                    lat.lock().unwrap().push(t.elapsed());
+                }
+                i += 1;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let loaded = p99(quiet_run(&quiet, 50).await);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for f in flood {
+        f.await.unwrap();
+    }
+    let noisy_p50 = {
+        let mut v = noisy_lat.lock().unwrap().clone();
+        v.sort();
+        v[v.len() / 2]
+    };
+    eprintln!("quiet p99 alone {alone:?}, under load {loaded:?}; noisy p50 {noisy_p50:?}");
+    // FIFO would put each quiet write behind ~60 queued noisy ones, i.e.
+    // ~15 rounds of 4 slots: >= 150 ms. Fair queueing: about one round.
+    assert!(
+        noisy_p50 > loaded,
+        "the flood did not queue: noisy p50 {noisy_p50:?}, quiet p99 {loaded:?}"
+    );
+    assert!(
+        loaded < alone + sync * 6,
+        "quiet p99 {loaded:?} under load vs {alone:?} alone"
+    );
+    c.nodes[&node].sync_delay.set(Duration::ZERO);
+    drop(apg);
+    drop_prefix(&c, &prefix).await;
+    c.shutdown().await;
+}
