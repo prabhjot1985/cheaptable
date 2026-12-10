@@ -583,9 +583,10 @@ fn tenant_resources(
         id("tenant-header"),
         json!({ "type": "request_transformer", "scope": "workspace", "config": {
             "headers": { "set": {
-                // apg (0.1.6) forwards a path-only URI: an HTTP/2 client's host
+                // apg 0.1.6 forwards a path-only URI: an HTTP/2 client's host
                 // was in :authority alone, so without a Host header the HTTP/2
-                // upstream request has no authority and fails (502).
+                // upstream request has no authority and fails (502). Fixed by
+                // VALKV-LABS/valkv-apg#20; drop this once a release has it.
                 "host": cfg.tenant_host(tid),
                 TENANT_HEADER: tid,
                 ROLE_HEADER: "{{ consumer.labels.role }}",
