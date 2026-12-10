@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 cheaptable-core.workspace = true
+cheaptable-obs.workspace = true
 slatedb.workspace = true
 foyer.workspace = true
 futures.workspace = true

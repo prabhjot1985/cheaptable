@@ -19,6 +19,7 @@ use pb::cluster_admin_server::{ClusterAdmin, ClusterAdminServer};
 use pb::tenant_admin_server::{TenantAdmin, TenantAdminServer};
 use tonic::{Request, Response, Status};
 
+use crate::audit::Actor;
 use crate::controller::Controller;
 use crate::error::ControlError;
 use crate::spec;
@@ -38,6 +39,12 @@ fn bind_tenant(md: &tonic::metadata::MetadataMap, t: &mut Option<pb::TenantConte
     if let Some(id) = proxy_tenant(md) {
         t.get_or_insert_with(Default::default).tenant_id = id;
     }
+}
+
+/// `tenant/<t>/table/<name>` for audit events.
+pub(crate) fn table_resource(t: &Option<pb::TenantContext>, name: &str) -> String {
+    let tenant = t.as_ref().map_or("", |t| t.tenant_id.as_str());
+    format!("tenant/{tenant}/table/{name}")
 }
 
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -97,8 +104,13 @@ impl Admin for ControlService {
         let md = req.metadata().clone();
         let mut r = req.into_inner();
         bind_tenant(&md, &mut r.tenant);
-        let r = self.c.create_table(&r).await;
-        Ok(Response::new(spec::table_pb(&self.or_status(r).await?)))
+        let res = self.c.create_table(&r).await;
+        Actor::from_metadata(&md).record(
+            "CreateTable",
+            &table_resource(&r.tenant, &r.table_name),
+            &res,
+        );
+        Ok(Response::new(spec::table_pb(&self.or_status(res).await?)))
     }
 
     async fn get_table(
@@ -146,8 +158,13 @@ impl Admin for ControlService {
         let md = req.metadata().clone();
         let mut r = req.into_inner();
         bind_tenant(&md, &mut r.tenant);
-        let r = self.c.update_table(&r).await;
-        Ok(Response::new(spec::table_pb(&self.or_status(r).await?)))
+        let res = self.c.update_table(&r).await;
+        Actor::from_metadata(&md).record(
+            "UpdateTable",
+            &table_resource(&r.tenant, &r.table_name),
+            &res,
+        );
+        Ok(Response::new(spec::table_pb(&self.or_status(res).await?)))
     }
 
     async fn delete_table(
@@ -164,6 +181,11 @@ impl Admin for ControlService {
                 .await
         }
         .await;
+        Actor::from_metadata(&md).record(
+            "DeleteTable",
+            &table_resource(&r.tenant, &r.table_name),
+            &res,
+        );
         self.or_status(res).await?;
         Ok(Response::new(pb::DeleteTableResponse {}))
     }
@@ -175,8 +197,13 @@ impl TenantAdmin for ControlService {
         &self,
         req: Request<pb::CreateTenantRequest>,
     ) -> Result<Response<pb::Tenant>, Status> {
-        let r = self.c.create_tenant(req.get_ref()).await;
-        let t = self.or_status(r).await?;
+        let res = self.c.create_tenant(req.get_ref()).await;
+        Actor::from_metadata(req.metadata()).record(
+            "CreateTenant",
+            &format!("tenant/{}", req.get_ref().tenant_id),
+            &res,
+        );
+        let t = self.or_status(res).await?;
         Ok(Response::new(tenant_pb(
             &t,
             self.c.tenant_host(&t.tenant_id),
@@ -215,8 +242,13 @@ impl TenantAdmin for ControlService {
         &self,
         req: Request<pb::UpdateTenantRequest>,
     ) -> Result<Response<pb::Tenant>, Status> {
-        let r = self.c.update_tenant(req.get_ref()).await;
-        let t = self.or_status(r).await?;
+        let res = self.c.update_tenant(req.get_ref()).await;
+        Actor::from_metadata(req.metadata()).record(
+            "UpdateTenant",
+            &format!("tenant/{}", req.get_ref().tenant_id),
+            &res,
+        );
+        let t = self.or_status(res).await?;
         Ok(Response::new(tenant_pb(
             &t,
             self.c.tenant_host(&t.tenant_id),
@@ -227,8 +259,13 @@ impl TenantAdmin for ControlService {
         &self,
         req: Request<pb::DeleteTenantRequest>,
     ) -> Result<Response<pb::DeleteTenantResponse>, Status> {
-        let r = self.c.delete_tenant(&req.get_ref().tenant_id).await;
-        self.or_status(r).await?;
+        let res = self.c.delete_tenant(&req.get_ref().tenant_id).await;
+        Actor::from_metadata(req.metadata()).record(
+            "DeleteTenant",
+            &format!("tenant/{}", req.get_ref().tenant_id),
+            &res,
+        );
+        self.or_status(res).await?;
         Ok(Response::new(pb::DeleteTenantResponse {}))
     }
 
@@ -236,8 +273,13 @@ impl TenantAdmin for ControlService {
         &self,
         req: Request<pb::CreateApiKeyRequest>,
     ) -> Result<Response<pb::CreateApiKeyResponse>, Status> {
-        let r = self.c.create_api_key(req.get_ref()).await;
-        let (rec, key) = self.or_status(r).await?;
+        let res = self.c.create_api_key(req.get_ref()).await;
+        let resource = match &res {
+            Ok((k, _)) => format!("tenant/{}/apikey/{}", k.tenant_id, k.key_id),
+            Err(_) => format!("tenant/{}/apikey", req.get_ref().tenant_id),
+        };
+        Actor::from_metadata(req.metadata()).record("CreateApiKey", &resource, &res);
+        let (rec, key) = self.or_status(res).await?;
         Ok(Response::new(pb::CreateApiKeyResponse {
             key: Some(api_key_pb(&rec)),
             api_key: key,
@@ -250,6 +292,11 @@ impl TenantAdmin for ControlService {
     ) -> Result<Response<pb::RevokeApiKeyResponse>, Status> {
         let r = req.get_ref();
         let res = self.c.revoke_api_key(&r.tenant_id, &r.key_id).await;
+        Actor::from_metadata(req.metadata()).record(
+            "RevokeApiKey",
+            &format!("tenant/{}/apikey/{}", r.tenant_id, r.key_id),
+            &res,
+        );
         self.or_status(res).await?;
         Ok(Response::new(pb::RevokeApiKeyResponse {}))
     }
@@ -283,12 +330,19 @@ impl ClusterAdmin for ControlService {
         &self,
         req: Request<pb::DrainNodeRequest>,
     ) -> Result<Response<pb::DrainNodeResponse>, Status> {
+        let actor = Actor::from_metadata(req.metadata());
         let r = req.into_inner();
         let timeout = match r.timeout_sec {
             0 => DEFAULT_DRAIN_TIMEOUT,
             s => Duration::from_secs(s as u64),
         };
         let res = self.c.drain_node(&r.node_id, timeout, r.force).await;
+        let action = if r.force {
+            "DrainNode(force)"
+        } else {
+            "DrainNode"
+        };
+        actor.record(action, &format!("node/{}", r.node_id), &res);
         Ok(Response::new(self.or_status(res).await?))
     }
 
@@ -297,6 +351,11 @@ impl ClusterAdmin for ControlService {
         req: Request<pb::UndrainNodeRequest>,
     ) -> Result<Response<pb::UndrainNodeResponse>, Status> {
         let res = self.c.undrain_node(&req.get_ref().node_id).await;
+        Actor::from_metadata(req.metadata()).record(
+            "UndrainNode",
+            &format!("node/{}", req.get_ref().node_id),
+            &res,
+        );
         self.or_status(res).await?;
         Ok(Response::new(pb::UndrainNodeResponse {}))
     }
@@ -333,7 +392,11 @@ pub async fn serve(
         .add_service(svc.tenant_server())
         .into_axum_router()
         .merge(crate::rest::router(svc.clone()))
-        .route("/healthz", axum::routing::get(|| async { "ok" }));
+        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            axum::routing::get(cheaptable_obs::metrics::handler),
+        );
     let tls = svc.controller().config().tls.clone();
     cheaptable_net::serve(listener, router, tls, shutdown).await
 }

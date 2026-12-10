@@ -34,6 +34,9 @@ use crate::shard::Shard;
 pub const SHARD_HEADER: &str = "x-ct-shard";
 pub const EPOCH_HEADER: &str = "x-ct-epoch";
 pub const TENANT_HEADER: &str = "x-ct-tenant";
+/// The caller's role and API key id, set by the proxy (for logs, traces, metrics).
+pub const ROLE_HEADER: &str = "x-ct-role";
+pub const KEY_ID_HEADER: &str = "x-ct-key-id";
 /// On a refusal: the epoch the caller should wait for before trying again.
 pub const STALE_HEADER: &str = "x-ct-stale-epoch";
 /// On a refusal: the epoch this node holds the shard at (0: not hosted).
@@ -268,5 +271,53 @@ mod tests {
         );
         assert_eq!(stale_hint(&NodeError::WrongShard { shard_id: 1 }, 5), None);
         assert_eq!(stale_hint(&NodeError::Unavailable("x".into()), 5), None);
+    }
+}
+
+/// Who a client request is from, as the proxy names it (spec §8.1): only
+/// the proxy sets these headers, never the client.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestContext {
+    pub tenant: Option<String>,
+    pub key_id: Option<String>,
+    pub role: Option<String>,
+}
+
+impl RequestContext {
+    pub fn from_headers(h: &axum::http::HeaderMap) -> Self {
+        let get = |name: &str| {
+            h.get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            tenant: get(TENANT_HEADER),
+            key_id: get(KEY_ID_HEADER),
+            role: get(ROLE_HEADER),
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_context_tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_proxy_headers() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(TENANT_HEADER, "acme".parse().unwrap());
+        h.insert(ROLE_HEADER, "readwrite".parse().unwrap());
+        // An anonymous caller: the proxy renders an empty key id.
+        h.insert(KEY_ID_HEADER, "".parse().unwrap());
+        assert_eq!(
+            RequestContext::from_headers(&h),
+            RequestContext {
+                tenant: Some("acme".into()),
+                key_id: None,
+                role: Some("readwrite".into()),
+            }
+        );
     }
 }

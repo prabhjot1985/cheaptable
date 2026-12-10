@@ -100,6 +100,8 @@ struct Args {
     /// yet waits for it.
     #[arg(long, env = "CT_ROUTE_WAIT_MS", default_value_t = 1000)]
     route_wait_ms: u64,
+    #[command(flatten)]
+    obs: cheaptable_obs::ObsArgs,
 }
 
 fn object_store(args: &Args) -> anyhow::Result<Arc<dyn ObjectStore>> {
@@ -140,12 +142,9 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // Logs go to stderr; stdout carries only the `listening on` line.
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
     let args = Args::parse();
+    // Logs go to stderr; stdout carries only the `listening on` line.
+    let obs = cheaptable_obs::init("cheaptable-node", &args.obs)?;
     tracing::info!(?args, "starting cheaptable-node");
 
     let config = match &args.shards_config {
@@ -255,5 +254,6 @@ async fn main() -> anyhow::Result<()> {
         Some(agent) => agent.shutdown().await?,
         None => node.shutdown().await?,
     }
+    obs.shutdown();
     Ok(())
 }

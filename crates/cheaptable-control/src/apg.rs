@@ -27,7 +27,7 @@
 //!   also the JWT role claim values) and **credentials** (API keys by SHA-256).
 //! * **Plugins**: `key_auth` (`x-api-key`), `jwt_auth` when the tenant has an
 //!   identity provider, `acl` per route, `request_transformer` setting
-//!   `x-ct-tenant: T`, and the tenant's quotas as `rate_limit` (reads:
+//!   `x-ct-tenant: T` and the caller's `x-ct-role` / `x-ct-key-id`, and the tenant's quotas as `rate_limit` (reads:
 //!   `max_rcu`, writes: `max_wcu`), `concurrency_limit` and `bandwidth_limit`,
 //!   each divided by the number of proxies (limits are counted per node).
 //!
@@ -49,6 +49,10 @@ use crate::error::Result;
 pub const SHARD_HEADER: &str = "x-ct-shard";
 pub const EPOCH_HEADER: &str = "x-ct-epoch";
 pub const TENANT_HEADER: &str = "x-ct-tenant";
+/// The caller's role (`readonly`, `readwrite`, `admin`) and API key id, for
+/// the nodes' logs, traces and metrics.
+pub const ROLE_HEADER: &str = "x-ct-role";
+pub const KEY_ID_HEADER: &str = "x-ct-key-id";
 pub const STALE_HEADER: &str = "x-ct-stale-epoch";
 /// gRPC clients name the table and PartitionKey in these metadata entries.
 pub const TABLE_HEADER: &str = "x-ct-table";
@@ -216,13 +220,15 @@ fn tenant_resources(
         );
     }
 
-    // Consumers: one per role; API keys and JWT role claims map onto them.
+    // Consumers: one per role, for JWT role claims, and one per API key in
+    // its role's group. Their labels name the role and key, which the proxy
+    // forwards to the nodes (ROLE_HEADER, KEY_ID_HEADER).
     for role in ApiRole::ALL {
         let g = role.group();
         put(
             "consumer",
             id(g),
-            json!({ "name": g, "custom_id": g, "groups": [g] }),
+            json!({ "name": g, "custom_id": g, "groups": [g], "labels": { "role": g } }),
         );
     }
     put(
@@ -231,9 +237,21 @@ fn tenant_resources(
         json!({ "name": "anonymous", "groups": ["anonymous"] }),
     );
     for k in inp.api_keys.iter().filter(|k| k.tenant_id == *tid) {
+        let g = k.role.group();
+        let consumer = id(&format!("key.{}", k.key_id));
+        put(
+            "consumer",
+            consumer.clone(),
+            json!({
+                "name": format!("key.{}", k.key_id),
+                "custom_id": k.key_id,
+                "groups": [g],
+                "labels": { "role": g, "key_id": k.key_id },
+            }),
+        );
         let mut c = json!({
             "type": "key",
-            "consumer_id": id(k.role.group()),
+            "consumer_id": consumer,
             "key_hash": k.key_sha256,
         });
         if let Some(ms) = k.expires_at_ms {
@@ -469,7 +487,11 @@ fn tenant_resources(
         "plugin",
         id("tenant-header"),
         json!({ "type": "request_transformer", "scope": "workspace", "config": {
-            "headers": { "set": { TENANT_HEADER: tid } },
+            "headers": { "set": {
+                TENANT_HEADER: tid,
+                ROLE_HEADER: "{{ consumer.labels.role }}",
+                KEY_ID_HEADER: "{{ consumer.labels.key_id }}",
+            } },
         } }),
     );
     if let Some(n) = q.max_concurrent_inflight {
@@ -772,7 +794,16 @@ mod tests {
         assert!(!want.contains_key("shard_map/ct.acme.map.tid2"));
 
         let cred = &want["credential/ct.acme.key.k1"]["data"];
-        assert_eq!(cred["consumer_id"], "ct.acme.readwrite");
+        assert_eq!(cred["consumer_id"], "ct.acme.key.k1");
+        let consumer = &want["consumer/ct.acme.key.k1"]["data"];
+        assert_eq!(consumer["groups"], json!(["readwrite"]));
+        assert_eq!(
+            consumer["labels"],
+            json!({ "role": "readwrite", "key_id": "k1" })
+        );
+        let headers = &want["plugin/ct.acme.tenant-header"]["data"]["config"]["headers"]["set"];
+        assert_eq!(headers[ROLE_HEADER], "{{ consumer.labels.role }}");
+        assert_eq!(headers[KEY_ID_HEADER], "{{ consumer.labels.key_id }}");
         assert_eq!(cred["expires_at"], "2026-01-01T00:00:00Z");
 
         let rest = &want["service/ct.acme.rest"]["data"];

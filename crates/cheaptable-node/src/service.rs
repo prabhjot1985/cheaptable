@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
+use tracing::Instrument;
+
 use cheaptable_core::entity::PropertyValue;
 use cheaptable_core::value::StoredValue;
 use cheaptable_proto::v1::{
@@ -112,7 +114,10 @@ impl Core {
     ) -> Result<Vec<Option<u64>>, NodeError> {
         // Run in its own task: once a frame is queued it must be applied even if the
         // client goes away, or later writes would wait on the LSN forever.
-        let task = tokio::spawn(async move { shard.write(ops, egt).await });
+        // It stays in the request's span (and trace).
+        let task = tokio::spawn(
+            async move { shard.write(ops, egt).await }.instrument(tracing::Span::current()),
+        );
         match tokio::time::timeout(self.node.options().write_timeout, task).await {
             Ok(r) => r.map_err(|e| NodeError::Unavailable(format!("write task failed: {e}")))?,
             // An HA write waiting for a backup: it may still be applied.

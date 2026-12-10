@@ -12,6 +12,7 @@ bytes.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+cheaptable-obs.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring.workspace = true

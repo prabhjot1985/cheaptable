@@ -611,9 +611,12 @@ impl ShardStore {
             settings.garbage_collector_options = None;
         }
         let path = self.prefix.trim_end_matches('/').to_owned();
+        // Object-store calls by API, cache hits and misses, compaction:
+        // into the process's Prometheus registry.
         let mut b = Db::builder(path.clone(), Arc::clone(&self.object_store))
             .with_settings(settings)
-            .with_merge_operator(Arc::new(CheapTableMergeOperator));
+            .with_merge_operator(Arc::new(CheapTableMergeOperator))
+            .with_metrics_recorder(cheaptable_obs::metrics::SlateRecorder::new(path.clone()));
         if self.config.embedded_compaction {
             let compactor = CompactorBuilder::new(path, Arc::clone(&self.object_store))
                 .with_options(compactor_options.unwrap_or_default())

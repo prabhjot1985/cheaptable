@@ -792,8 +792,13 @@ impl Writer {
         let active = self.active.as_mut().expect("active segment");
         let buf = self.staging.padded();
         let n = buf.len() as u64;
-        match self.io.write_sync(&active.file, self.write_base, buf) {
+        let started = std::time::Instant::now();
+        let r = self.io.write_sync(&active.file, self.write_base, buf);
+        metrics::SYNC_SECONDS.observe(started.elapsed().as_secs_f64() + delay.as_secs_f64());
+        match r {
             Ok(()) => {
+                metrics::SYNC_FRAMES.observe(self.pending.len() as f64);
+                metrics::BYTES.inc_by(n);
                 *self.shared.durable.lock().unwrap() = last;
                 self.shared.flushes.fetch_add(1, Ordering::Relaxed);
                 self.shared.bytes.fetch_add(n, Ordering::Relaxed);
@@ -810,6 +815,7 @@ impl Writer {
     }
 
     fn poison(&mut self, e: &WalError) {
+        metrics::POISONED.inc();
         let msg = e.to_string();
         tracing::error!(error = %msg, dir = %self.dir.display(), "WAL poisoned");
         for (tx, _) in self.pending.drain(..) {
@@ -942,4 +948,51 @@ impl Writer {
             self.prealloc_inflight += 1;
         }
     }
+}
+
+/// WAL metrics, process-wide (every shard's journal).
+mod metrics {
+    use std::sync::LazyLock;
+
+    use cheaptable_obs::metrics::prometheus::{Histogram, HistogramOpts, IntCounter};
+    use cheaptable_obs::metrics::{LATENCY_BUCKETS, register};
+
+    pub static SYNC_SECONDS: LazyLock<Histogram> = LazyLock::new(|| {
+        register(
+            Histogram::with_opts(
+                HistogramOpts::new(
+                    "ct_wal_fdatasync_seconds",
+                    "Group-commit write + fdatasync latency",
+                )
+                .buckets(LATENCY_BUCKETS.to_vec()),
+            )
+            .unwrap(),
+        )
+    });
+    pub static SYNC_FRAMES: LazyLock<Histogram> = LazyLock::new(|| {
+        register(
+            Histogram::with_opts(
+                HistogramOpts::new(
+                    "ct_wal_frames_per_sync",
+                    "Frames made durable by one fdatasync",
+                )
+                .buckets(vec![1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0, 256.0]),
+            )
+            .unwrap(),
+        )
+    });
+    pub static BYTES: LazyLock<IntCounter> = LazyLock::new(|| {
+        register(
+            IntCounter::new(
+                "ct_wal_written_bytes_total",
+                "Bytes written to WAL segments",
+            )
+            .unwrap(),
+        )
+    });
+    pub static POISONED: LazyLock<IntCounter> = LazyLock::new(|| {
+        register(
+            IntCounter::new("ct_wal_poisoned_total", "Journals failed by an I/O error").unwrap(),
+        )
+    });
 }

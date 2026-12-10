@@ -156,8 +156,8 @@ type FrameStream = Pin<Box<dyn Stream<Item = Result<pb::ReplicateFrame, Status>>
 
 /// Acks go out in the order of the requests they answer.
 enum AckItem {
-    /// Frame `lsn`, once durable.
-    Durable(DurableAck, u64),
+    /// Frame `lsn`, once durable; its span (if traced) ends then.
+    Durable(DurableAck, u64, Option<tracing::Span>),
     Heartbeat(u64),
     /// Answer to `open` / `reset`: the log now ends at this frame.
     Position(Position),
@@ -284,6 +284,7 @@ impl pb::replication_server::Replication for ReplicationService {
                                 epoch: f.header.epoch,
                                 lsn: f.header.lsn,
                                 frame: b.to_vec(),
+                                traceparent: String::new(),
                             };
                             if tx.send(Ok(m)).await.is_err() {
                                 return;
@@ -318,7 +319,7 @@ async fn feed(
         let (mut last, mut hb) = (0u64, 0u64);
         while let Some(item) = ack_rx.recv().await {
             let a = match item {
-                AckItem::Durable(d, lsn) => match d.wait().await {
+                AckItem::Durable(d, lsn, _span) => match d.wait().await {
                     Ok(_) => {
                         last = lsn;
                         pb::ReplicateAck {
@@ -402,11 +403,16 @@ async fn feed(
                         f.epoch
                     )));
                 }
+                let span = (!f.traceparent.is_empty()).then(|| {
+                    let s = tracing::info_span!("replica_append", lsn = f.lsn, epoch);
+                    cheaptable_obs::trace::set_parent_from_traceparent(&s, &f.traceparent);
+                    s
+                });
                 let d = wal
                     .submit_raw(epoch, f.lsn, f.frame.into())
                     .map_err(|e| to_status(e.into()))?;
                 frames += 1;
-                let _ = acks.send(AckItem::Durable(d, f.lsn));
+                let _ = acks.send(AckItem::Durable(d, f.lsn, span));
             }
             Msg::Heartbeat(h) => {
                 let _ = acks.send(AckItem::Heartbeat(h.id));

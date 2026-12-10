@@ -39,35 +39,112 @@ pub fn router(node: Arc<Node>) -> axum::Router {
         .merge(crate::rest::router(Arc::clone(&node)))
         .layer(axum::middleware::from_fn_with_state(node, admit))
         .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route(
+            "/metrics",
+            axum::routing::get(cheaptable_obs::metrics::handler),
+        )
 }
 
 /// Client data-plane requests (gRPC `DataPlane`, REST) take an admission
 /// slot for their tenant (`x-ct-tenant`, set by the proxy) while they run;
-/// node-to-node and controller traffic does not.
+/// node-to-node and controller traffic does not. Each runs in a `request`
+/// span that continues the caller's trace (`traceparent`), and is counted
+/// per tenant.
 async fn admit(
     axum::extract::State(node): axum::extract::State<Arc<Node>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
+    use tracing::Instrument;
     let path = req.uri().path();
-    if !(path.starts_with("/cheaptable.v1.DataPlane/") || path.starts_with("/v1/tables/")) {
+    let grpc = path.starts_with("/cheaptable.v1.DataPlane/");
+    if !(grpc || path.starts_with("/v1/tables/")) {
         return next.run(req).await;
     }
-    let tenant = req
-        .headers()
-        .get(crate::routing::TENANT_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or(crate::admission::NO_TENANT)
-        .to_owned();
-    // A large request counts as several small ones.
-    let cost = 1 + req
+    let ctx = crate::routing::RequestContext::from_headers(req.headers());
+    let tenant = ctx
+        .tenant
+        .clone()
+        .unwrap_or_else(|| crate::admission::NO_TENANT.to_owned());
+    let op = if grpc {
+        path.rsplit('/').next().unwrap_or("").to_owned()
+    } else {
+        req.method().as_str().to_owned()
+    };
+    let span = tracing::info_span!("request", %tenant, %op, path = %path,
+        key_id = ctx.key_id.as_deref().unwrap_or(""), role = ctx.role.as_deref().unwrap_or(""));
+    cheaptable_obs::trace::set_parent_from_headers(&span, req.headers());
+    let bytes = req
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-        .unwrap_or(0)
-        / (64 * 1024);
-    let _permit = node.admission().acquire(&tenant, cost).await;
-    next.run(req).await
+        .unwrap_or(0);
+    // A large request counts as several small ones.
+    let cost = 1 + bytes / (64 * 1024);
+    let protocol = if grpc { "grpc" } else { "rest" };
+    async move {
+        let queued = std::time::Instant::now();
+        let _permit = node.admission().acquire(&tenant, cost).await;
+        metrics::ADMISSION_WAIT
+            .with_label_values(&[tenant.as_str()])
+            .observe(queued.elapsed().as_secs_f64());
+        let started = std::time::Instant::now();
+        let resp = next.run(req).await;
+        let code = match resp.headers().get("grpc-status") {
+            Some(v) => v.to_str().unwrap_or("?").to_owned(),
+            None if grpc => "0".to_owned(),
+            None => resp.status().as_u16().to_string(),
+        };
+        metrics::REQUESTS
+            .with_label_values(&[tenant.as_str(), protocol, op.as_str(), code.as_str()])
+            .inc();
+        metrics::REQUEST_SECONDS
+            .with_label_values(&[tenant.as_str(), protocol])
+            .observe(started.elapsed().as_secs_f64());
+        metrics::REQUEST_BYTES
+            .with_label_values(&[tenant.as_str()])
+            .inc_by(bytes);
+        resp
+    }
+    .instrument(span)
+    .await
+}
+
+/// Data-plane metrics, per tenant (spec M5 task 3).
+mod metrics {
+    use std::sync::LazyLock;
+
+    use cheaptable_obs::metrics::prometheus::{HistogramVec, IntCounterVec};
+    use cheaptable_obs::metrics::{counter_vec, histogram_vec};
+
+    pub static REQUESTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        counter_vec(
+            "ct_requests_total",
+            "Data-plane requests by tenant, protocol, operation and status code",
+            &["tenant", "protocol", "op", "code"],
+        )
+    });
+    pub static REQUEST_SECONDS: LazyLock<HistogramVec> = LazyLock::new(|| {
+        histogram_vec(
+            "ct_request_seconds",
+            "Data-plane request latency after admission",
+            &["tenant", "protocol"],
+        )
+    });
+    pub static ADMISSION_WAIT: LazyLock<HistogramVec> = LazyLock::new(|| {
+        histogram_vec(
+            "ct_admission_wait_seconds",
+            "Time a request queued for an admission slot (weighted fair queueing)",
+            &["tenant"],
+        )
+    });
+    pub static REQUEST_BYTES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        counter_vec(
+            "ct_request_bytes_total",
+            "Data-plane request body bytes",
+            &["tenant"],
+        )
+    });
 }
 
 /// `Replication` only, for a dedicated replication port.

@@ -82,9 +82,12 @@ struct Peer {
     task: JoinHandle<()>,
 }
 
+/// A frame queued for the backups, with the trace context of its write.
+type Queued = (u64, Bytes, String);
+
 #[derive(Default)]
 struct Buffer {
-    frames: VecDeque<(u64, Bytes)>,
+    frames: VecDeque<Queued>,
     bytes: usize,
 }
 
@@ -93,15 +96,15 @@ impl Buffer {
         self.frames.front().map(|f| f.0)
     }
 
-    fn get(&self, lsn: u64) -> Option<&Bytes> {
+    fn get(&self, lsn: u64) -> Option<&Queued> {
         let first = self.first()?;
         let i = lsn.checked_sub(first)? as usize;
-        self.frames.get(i).map(|f| &f.1)
+        self.frames.get(i)
     }
 
     fn pop_through(&mut self, lsn: u64) {
         while self.first().is_some_and(|f| f <= lsn) {
-            if let Some((_, b)) = self.frames.pop_front() {
+            if let Some((_, b, _)) = self.frames.pop_front() {
                 self.bytes -= b.len();
             }
         }
@@ -145,7 +148,7 @@ impl Replicator {
         let mut buf = Buffer::default();
         for (lsn, b) in spec.tail {
             buf.bytes += b.len();
-            buf.frames.push_back((lsn, b));
+            buf.frames.push_back((lsn, b, String::new()));
         }
         let r = Arc::new(Replicator {
             table_id: spec.table_id,
@@ -177,19 +180,35 @@ impl Replicator {
     }
 
     /// Queues frame `lsn` for every backup. Call in LSN order (under the
-    /// shard's sequencer lock).
+    /// shard's sequencer lock), in the span of the write: its trace context
+    /// travels with the frame.
     pub fn push(&self, lsn: u64, frame: Bytes) {
+        let trace = cheaptable_obs::trace::current_traceparent().unwrap_or_default();
         {
             let mut b = self.buf.lock().unwrap();
             b.bytes += frame.len();
-            b.frames.push_back((lsn, frame));
+            b.frames.push_back((lsn, frame, trace));
             while b.bytes > self.cfg.buffer_bytes && b.frames.len() > 1 {
-                if let Some((_, f)) = b.frames.pop_front() {
+                if let Some((_, f, _)) = b.frames.pop_front() {
                     b.bytes -= f.len();
                 }
             }
         }
         self.last_lsn.send_replace(lsn);
+        self.record_lag();
+    }
+
+    fn labels(&self) -> [String; 2] {
+        [self.table_id.clone(), self.shard_id.to_string()]
+    }
+
+    /// Frames written but not yet fsynced on any backup.
+    fn record_lag(&self) {
+        let lag = self.last_lsn.borrow().saturating_sub(*self.quorum.borrow());
+        let l = self.labels();
+        metrics::QUORUM_LAG
+            .with_label_values(&[l[0].as_str(), l[1].as_str()])
+            .set(lag as i64);
     }
 
     /// The backup set changed (healing, drain): streams to removed nodes stop,
@@ -312,6 +331,8 @@ impl Replicator {
 
     /// Stops every stream; quorum waiters fail.
     pub fn stop(&self) {
+        let l = self.labels();
+        let _ = metrics::QUORUM_LAG.remove_label_values(&[l[0].as_str(), l[1].as_str()]);
         self.stopped.send_replace(true);
         for p in self.peers.lock().unwrap().values() {
             p.task.abort();
@@ -334,6 +355,7 @@ impl Replicator {
                 false
             }
         });
+        self.record_lag();
         // Every backup has these: no stream needs them from memory.
         self.buf.lock().unwrap().pop_through(min);
     }
@@ -380,7 +402,7 @@ impl Replicator {
             return None;
         }
         if let Some(b) = self.buf.lock().unwrap().get(lsn) {
-            return frame_epoch(b);
+            return frame_epoch(&b.1);
         }
         let durable = self.wal.durable_position().lsn;
         if lsn > durable {
@@ -533,7 +555,7 @@ impl Replicator {
                     // Not durable locally yet: wait for the writer.
                     tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                for (lsn, frame) in frames {
+                for (lsn, frame, traceparent) in frames {
                     let m = pb::ReplicateRequest {
                         msg: Some(Msg::Frame(pb::ReplicateFrame {
                             table_id: String::new(),
@@ -543,6 +565,7 @@ impl Replicator {
                             epoch: frame_epoch(&frame).unwrap_or(self.epoch),
                             lsn,
                             frame: frame.to_vec(),
+                            traceparent,
                         })),
                     };
                     if tx.send(m).await.is_err() {
@@ -595,16 +618,16 @@ impl Replicator {
         &self,
         next: u64,
         reader: &mut Option<TailReader>,
-    ) -> Result<Vec<(u64, Bytes)>, End> {
+    ) -> Result<Vec<Queued>, End> {
         {
             let b = self.buf.lock().unwrap();
             if b.first().is_some_and(|f| f <= next) {
                 let mut out = vec![];
                 let mut bytes = 0;
                 let mut lsn = next;
-                while let Some(f) = b.get(lsn) {
+                while let Some((_, f, t)) = b.get(lsn) {
                     bytes += f.len();
-                    out.push((lsn, f.clone()));
+                    out.push((lsn, f.clone(), t.clone()));
                     lsn += 1;
                     if bytes >= self.cfg.batch_bytes {
                         break;
@@ -636,7 +659,7 @@ impl Replicator {
             .map(|f| {
                 let mut b = bytes::BytesMut::with_capacity(f.encoded_len());
                 f.encode(&mut b);
-                (f.header.lsn, b.freeze())
+                (f.header.lsn, b.freeze(), String::new())
             })
             .collect())
     }
@@ -660,4 +683,20 @@ impl Drop for Replicator {
 /// The epoch in an encoded frame's header.
 fn frame_epoch(frame: &[u8]) -> Option<u64> {
     Some(u64::from_le_bytes(frame.get(8..16)?.try_into().ok()?))
+}
+
+mod metrics {
+    use std::sync::LazyLock;
+
+    use cheaptable_obs::metrics::gauge_vec;
+    use cheaptable_obs::metrics::prometheus::IntGaugeVec;
+
+    /// Per HA primary shard: frames written but not yet fsynced on a backup.
+    pub static QUORUM_LAG: LazyLock<IntGaugeVec> = LazyLock::new(|| {
+        gauge_vec(
+            "ct_replication_quorum_lag_frames",
+            "Frames an HA primary wrote that no backup has fsynced yet",
+            &["table_id", "shard"],
+        )
+    });
 }

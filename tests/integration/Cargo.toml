@@ -15,6 +15,11 @@ cheaptable-control.workspace = true
 cheaptable-compactor.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
+cheaptable-obs.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+tracing-opentelemetry.workspace = true
+tracing.workspace = true
 cheaptable-proto.workspace = true
 cheaptable-storage.workspace = true
 cheaptable-wal.workspace = true

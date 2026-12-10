@@ -73,6 +73,8 @@ struct Args {
     /// apg `certificate` resource id the proxy presents to nodes (mTLS).
     #[arg(long, env = "CT_APG_CLIENT_CERT")]
     apg_client_cert: Option<String>,
+    #[command(flatten)]
+    obs: cheaptable_obs::ObsArgs,
 }
 
 async fn shutdown_signal() {
@@ -92,11 +94,8 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
     let args = Args::parse();
+    let obs = cheaptable_obs::init("cheaptable-control", &args.obs)?;
     tracing::info!(?args, "starting cheaptable-control");
 
     let meta = MetaStore::connect(&args.etcd_endpoints, &args.etcd_prefix).await?;
@@ -144,5 +143,6 @@ async fn main() -> anyhow::Result<()> {
     serve(listener, handle.controller.clone(), shutdown_signal()).await?;
     tracing::info!("shutting down: resigning leadership");
     handle.shutdown().await;
+    obs.shutdown();
     Ok(())
 }
