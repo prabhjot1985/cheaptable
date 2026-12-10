@@ -82,6 +82,8 @@ pub struct ShardParams {
     pub idle_park_after: Option<Duration>,
     /// HA primary: its backups. `None`: Non-HA owner.
     pub replicas: Option<Vec<String>>,
+    /// HA primary: backups joining (learners), with whom each replaces.
+    pub learners: Vec<crate::primary::Learner>,
     /// The tenant's own block cache size; `None`: the node's shared cache.
     pub cache_bytes: Option<u64>,
 }
@@ -196,6 +198,7 @@ impl Node {
                     default_ttl_ms: t.default_ttl_ms(),
                     idle_park_after: t.idle_park_after(),
                     replicas: None,
+                    learners: vec![],
                     cache_bytes: None,
                 };
                 node.open_shard(params)
@@ -543,6 +546,7 @@ impl Node {
                     .ok_or_else(|| NodeError::Unavailable("HA needs cluster mode".into()))?
                     .to_owned(),
                 replicas,
+                learners: p.learners.clone(),
                 peers: Arc::clone(&self.peers),
                 config: self.opts.repl.clone(),
             }),
@@ -827,6 +831,7 @@ mod tests {
             default_ttl_ms: 0,
             idle_park_after: None,
             replicas: None,
+            learners: vec![],
             cache_bytes: None,
         }
     }

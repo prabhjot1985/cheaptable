@@ -159,6 +159,8 @@ pub struct ShardSpec {
 pub struct HaSpec {
     pub node_id: String,
     pub replicas: Vec<String>,
+    /// Joining backups and whom they replace.
+    pub learners: Vec<crate::primary::Learner>,
     pub peers: Arc<PeerDirectory>,
     pub config: ReplConfig,
 }
@@ -333,6 +335,7 @@ impl Shard {
                 epoch: p.epoch,
                 node_id: ha.node_id,
                 replicas: ha.replicas,
+                learners: ha.learners,
                 flushed_lsn: s3.lsn,
                 tail,
                 last_lsn: marker - 1,
@@ -506,6 +509,7 @@ impl Shard {
             default_ttl_ms: self.default_ttl_ms(),
             idle_park_after: Some(self.store.config().idle_park_after),
             replicas: self.repl.as_ref().map(|r| r.replicas()),
+            learners: self.repl.as_ref().map(|r| r.learners()).unwrap_or_default(),
             cache_bytes: self.cache_bytes,
         }
     }
@@ -535,14 +539,17 @@ impl Shard {
         self.repl.as_ref()
     }
 
-    /// The backup set changed (same epoch): healing or a drained backup.
-    pub fn set_replicas(&self, ids: &[String]) {
+    /// The backup set changed (same epoch): healing or a drained backup;
+    /// `learners` are joining backups, not counted yet.
+    pub fn set_replicas(&self, ids: &[String], learners: &[crate::primary::Learner]) {
+        let mut want = learners.to_vec();
+        want.sort();
         if let Some(r) = &self.repl
-            && r.replicas() != sorted(ids)
+            && (r.replicas() != sorted(ids) || r.learners() != want)
         {
             tracing::info!(table = %self.table_id, shard = self.shard_id(), replicas = ?ids,
-                "backup set changed");
-            r.set_replicas(ids);
+                ?learners, "backup set changed");
+            r.set_members(ids, learners);
         }
     }
 

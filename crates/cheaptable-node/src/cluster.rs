@@ -487,6 +487,7 @@ fn params(r: &ShardRecord) -> ShardParams {
         default_ttl_ms: r.default_ttl_sec.saturating_mul(1000),
         idle_park_after: Some(Duration::from_secs(r.idle_park_after_seconds)),
         replicas: r.ha_mode.is_ha().then(|| r.replicas.clone()),
+        learners: learners(r),
         cache_bytes: r.max_cache_bytes,
     }
 }
@@ -791,7 +792,7 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             if sh.default_ttl_ms() != ttl {
                 sh.set_default_ttl_ms(ttl);
             }
-            sh.set_replicas(&r.replicas);
+            sh.set_replicas(&r.replicas, &learners(r));
             continue;
         }
         if local.waiting(key) {
@@ -848,10 +849,9 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
             continue;
         }
         let role = r.role_of(me).unwrap_or(Role::Primary);
-        want.insert(
-            key.clone(),
-            ready_report(me, &key, sh.epoch, role, sh.applied_lsn()),
-        );
+        let mut rep = ready_report(me, &key, sh.epoch, role, sh.applied_lsn());
+        rep.caught_up = sh.replicator().map(|r| r.caught_up()).unwrap_or_default();
+        want.insert(key.clone(), rep);
     }
     for b in node.backups() {
         let key = (b.table_id.clone(), b.shard_id);
@@ -866,7 +866,8 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
     }
     for (key, rep) in &want {
         let same = local.reports.get(key).is_some_and(|cur| {
-            (cur.epoch, cur.role, cur.state) == (rep.epoch, rep.role, rep.state)
+            (cur.epoch, cur.role, cur.state, &cur.caught_up)
+                == (rep.epoch, rep.role, rep.state, &rep.caught_up)
         });
         if !same {
             report(s, local, key, rep.clone()).await;
@@ -909,6 +910,13 @@ async fn finish_release(s: &Shared, local: &mut Local, key: &Key) {
     withdraw(s, local, key).await;
 }
 
+fn learners(r: &ShardRecord) -> Vec<crate::primary::Learner> {
+    r.joining
+        .iter()
+        .map(|j| (j.node_id.clone(), j.replaces.clone()))
+        .collect()
+}
+
 fn ready_report(me: &str, key: &Key, epoch: u64, role: Role, applied_lsn: u64) -> ShardReport {
     ShardReport {
         node_id: me.to_owned(),
@@ -918,6 +926,7 @@ fn ready_report(me: &str, key: &Key, epoch: u64, role: Role, applied_lsn: u64) -
         role,
         state: ReportState::Ready,
         applied_lsn,
+        caught_up: vec![],
         error: None,
         updated_at_ms: now_ms(),
     }

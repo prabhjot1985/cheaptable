@@ -51,8 +51,9 @@ use std::time::{Duration, Instant};
 
 use cheaptable_core::shard::{partition_hash, split_ranges};
 use cheaptable_meta::{
-    DrainRecord, Fence, GcRecord, LeaderRecord, MAX_TXN_OPS, MetaStore, Quotas, ReportState,
-    ShardRecord, ShardState, TableRecord, TableStatus, TenantRecord, Versioned, encode, now_ms,
+    DrainRecord, Fence, GcRecord, JoiningBackup, LeaderRecord, MAX_TXN_OPS, MetaStore, Quotas,
+    ReportState, ShardRecord, ShardState, TableRecord, TableStatus, TenantRecord, Versioned,
+    encode, now_ms,
 };
 use cheaptable_proto::v1 as pb;
 use serde::Serialize;
@@ -554,6 +555,7 @@ impl Controller {
                         .max_cache_bytes
                         .or(self.cfg.default_quotas.max_cache_bytes),
                     failover_to: None,
+                    joining: None,
                 };
                 (keys.shard(&table_id, r.shard_id), rec)
             })
@@ -921,6 +923,7 @@ impl Controller {
             n.epoch += 1;
             n.state = ShardState::Fencing;
             n.handoff_from = None;
+            n.joining = None;
             n.failover_to = Some(target.clone());
             let route_key = self
                 .meta
@@ -1225,7 +1228,11 @@ impl Controller {
                             self.start_failover(st, v, &why, &route_key, plan);
                             continue;
                         }
-                        if self.plan_heal(st, v, &mut placer, plan) {
+                        if v.value.joining.is_some() {
+                            if self.plan_join(st, v, plan) {
+                                continue;
+                            }
+                        } else if self.plan_heal(st, v, &mut placer, plan) {
                             continue;
                         }
                     }
@@ -1360,6 +1367,8 @@ impl Controller {
         s.epoch += 1;
         s.state = ShardState::Fencing;
         s.handoff_from = None;
+        // A joining backup is not fenced; healing adds one again later.
+        s.joining = None;
         tracing::warn!(table = %s.table_name, shard = s.shard_id, primary = %s.primary_node_id,
             epoch = s.epoch, %why, "failover: fencing the shard's log");
         let route = route_for(&s, last_addr(st, route_key, &s.primary_node_id));
@@ -1463,6 +1472,7 @@ impl Controller {
         n.state = ShardState::Active;
         n.handoff_from = None;
         n.failover_to = None;
+        n.joining = None;
         tracing::info!(table = %s.table_name, shard = s.shard_id, epoch = s.epoch,
             primary = %winner, last_epoch = tail.0, last_lsn = tail.1,
             replicas = ?n.replicas, "failover: promoting");
@@ -1625,6 +1635,39 @@ impl Controller {
         }
     }
 
+    /// A backup is joining HA shard `v` (healing, a drained backup): once the
+    /// primary reports it holds everything acknowledged, swap it in for the
+    /// backup it replaces; if its node went down, give up on it (healing
+    /// starts over). Returns whether it planned a change.
+    fn plan_join(&self, st: &ClusterState, v: &Versioned<ShardRecord>, plan: &mut Plan) -> bool {
+        let s = &v.value;
+        let Some(j) = &s.joining else { return false };
+        if plan.touched.contains(&v.key) {
+            return false;
+        }
+        let caught_up = st
+            .report(&s.primary_node_id, &s.table_id, s.shard_id)
+            .is_some_and(|r| r.epoch == s.epoch && r.caught_up.contains(&j.node_id));
+        let draining = st.drains.contains_key(&j.node_id);
+        let mut n = s.clone();
+        n.joining = None;
+        if caught_up && !draining {
+            match n.replicas.iter_mut().find(|r| **r == j.replaces) {
+                Some(r) => *r = j.node_id.clone(),
+                None => n.replicas.push(j.node_id.clone()),
+            }
+            tracing::info!(table = %s.table_name, shard = s.shard_id, new = %j.node_id,
+                old = %j.replaces, "joining backup caught up; swapped in");
+        } else if !st.is_alive(&j.node_id) || draining {
+            tracing::warn!(table = %s.table_name, shard = s.shard_id, node = %j.node_id,
+                "joining backup's node is down or draining; dropping it");
+        } else {
+            return false;
+        }
+        plan.push(Unit::default().unchanged(v).put(&v.key, &n));
+        true
+    }
+
     /// Moves shards off draining nodes. Returns, per node, why shards could not move.
     ///
     /// A graceful drain writes nothing about a primary shard until its node
@@ -1652,6 +1695,10 @@ impl Controller {
                 let s = &v.value;
                 let is_member = s.primary_node_id == *node || s.replicas.contains(node);
                 if !is_member || s.state != ShardState::Active || plan.touched.contains(&v.key) {
+                    continue;
+                }
+                // A backup of the shard is being replaced: wait for that.
+                if s.joining.is_some() && s.primary_node_id != *node {
                     continue;
                 }
                 let Some(t) = st.table_by_id(&s.table_id) else {
@@ -1847,8 +1894,12 @@ fn move_off(
         out.epoch += 1;
         out.state = ShardState::Moving;
         out.handoff_from = Some(node.to_owned());
+        // At the new epoch the log restarts from the new primary; a backup
+        // that was joining is dropped (healing adds one again).
+        out.joining = None;
     } else {
-        // Swap the backup directly; the new one copies the log from the primary.
+        // The new backup joins first (a learner) and replaces this one once
+        // it copied the log from the primary (plan_join).
         let exclude: HashSet<&str> = s.members().collect();
         let avoid: HashSet<String> = s
             .members()
@@ -1861,9 +1912,10 @@ fn move_off(
             .ok_or("no eligible node for a new backup outside the other members' AZs")?;
         placer.remove(node, false);
         placer.add(&backup, false);
-        for r in out.replicas.iter_mut().filter(|r| *r == node) {
-            *r = backup.clone();
-        }
+        out.joining = Some(JoiningBackup {
+            node_id: backup,
+            replaces: node.to_owned(),
+        });
     }
     Ok(out)
 }

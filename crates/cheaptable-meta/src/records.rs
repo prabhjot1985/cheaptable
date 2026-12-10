@@ -369,6 +369,18 @@ pub struct ShardRecord {
     /// for. It is promoted if its log is as long as any other candidate's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failover_to: Option<String>,
+    /// HA: a backup joining to replace `replaces` (healing, a drained
+    /// backup). It copies the log as a learner: not counted for acks, the
+    /// read lease or failovers, until it caught up (reports `READY` at the
+    /// epoch) and the controller swaps it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joining: Option<JoiningBackup>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoiningBackup {
+    pub node_id: String,
+    pub replaces: String,
 }
 
 impl ShardRecord {
@@ -380,7 +392,9 @@ impl ShardRecord {
             } else {
                 Role::NonHaOwner
             })
-        } else if self.replicas.iter().any(|r| r == node_id) {
+        } else if self.replicas.iter().any(|r| r == node_id)
+            || self.joining.as_ref().is_some_and(|j| j.node_id == node_id)
+        {
             Some(Role::Backup)
         } else {
             None
@@ -403,6 +417,7 @@ impl ShardRecord {
         std::iter::once(self.primary_node_id.as_str())
             .chain(self.replicas.iter().map(String::as_str))
             .chain(self.handoff_from.as_deref())
+            .chain(self.joining.as_ref().map(|j| j.node_id.as_str()))
     }
 }
 
@@ -432,6 +447,9 @@ pub struct ShardReport {
     pub state: ReportState,
     #[serde(default)]
     pub applied_lsn: u64,
+    /// HA primary: joining backups that hold everything acknowledged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caught_up: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub updated_at_ms: i64,
@@ -490,6 +508,7 @@ mod tests {
             max_memtable_bytes: None,
             max_cache_bytes: None,
             failover_to: None,
+            joining: None,
         }
     }
 

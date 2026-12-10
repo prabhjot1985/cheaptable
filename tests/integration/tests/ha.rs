@@ -297,3 +297,77 @@ async fn force_failover_promotes_the_chosen_backup_without_losing_writes() {
     settled(&c, &table_id, Duration::from_secs(10)).await;
     c.shutdown().await;
 }
+
+/// A drained backup is replaced add-first: the new backup joins as a learner
+/// while the old one still counts, and is swapped in once it holds every
+/// acknowledged write; the shard never runs with fewer than two backups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn drained_backup_is_replaced_only_after_its_successor_caught_up() {
+    let Some(etcd) = etcd() else { return };
+    let mut c = ha_cluster(etcd).await;
+    c.start_nodes(&AZS, 2).await;
+    let table_id = create_ha(&c, "orders").await;
+    write_rows(&rt(&c), 50, 0).await;
+    let s0 = settled(&c, &table_id, Duration::from_secs(10)).await;
+    let old = s0.replicas[0].clone();
+
+    // Writers keep going through the change; every acked write is recorded.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let acked = std::sync::Mutex::new(Vec::new());
+    let writer = async {
+        let r = rt(&c);
+        let mut i = 0i64;
+        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+            if r.upsert(&format!("w{i}"), "row", i).await.is_ok() {
+                acked.lock().unwrap().push(i);
+            }
+            i += 1;
+        }
+    };
+    // Watch the record: while a backup joins, the old one is still a voter.
+    let watcher = async {
+        let mut seen = None;
+        for _ in 0..600 {
+            let s = c.shard(&table_id, 0).await;
+            if let Some(j) = &s.joining {
+                assert_eq!(j.replaces, old);
+                assert!(s.replicas.contains(&old), "{s:?}");
+                assert_eq!(s.replicas.len(), 2, "{s:?}");
+                seen = Some(j.node_id.clone());
+            }
+            if let (Some(n), None) = (&seen, &s.joining) {
+                return (n.clone(), s);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("no add-first replacement observed");
+    };
+    let change = async {
+        let (res, w) = tokio::join!(c.drain(&old, false, 30), watcher);
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        (res, w)
+    };
+    let ((res, (joined, swapped)), ()) = tokio::join!(change, writer);
+    assert!(res.complete, "{res:?}");
+    assert!(swapped.replicas.contains(&joined), "{swapped:?}");
+    assert!(
+        !swapped.log_members().contains(&old.as_str()),
+        "{swapped:?}"
+    );
+    assert_eq!(spread(&c, &swapped).len(), 3, "{swapped:?}");
+
+    // The new backup holds the log: lose the primary.
+    let s1 = settled(&c, &table_id, Duration::from_secs(10)).await;
+    c.crash_node(&s1.primary_node_id).await;
+    check_rows(&rt(&c), 50, 0).await;
+    let acked = acked.lock().unwrap().clone();
+    assert!(!acked.is_empty());
+    for i in acked {
+        assert_eq!(
+            rt(&c).get(&format!("w{i}"), "row").await.unwrap(),
+            Some(i),
+            "w{i}"
+        );
+    }
+    c.shutdown().await;
+}
