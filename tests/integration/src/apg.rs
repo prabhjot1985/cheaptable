@@ -36,6 +36,7 @@ pub struct Apg {
     bin: PathBuf,
     etcd: Vec<String>,
     prefix: String,
+    env: Vec<(String, String)>,
     child: Option<Child>,
 }
 
@@ -43,6 +44,18 @@ impl Apg {
     /// Starts a proxy node reading `prefix` from `etcd`, with its config
     /// cache in `data_dir`. Plain HTTP on [`Self::http`] proxies traffic.
     pub fn start(bin: &Path, etcd: &[String], prefix: &str, node_id: &str, data_dir: &Path) -> Apg {
+        Self::start_with_env(bin, etcd, prefix, node_id, data_dir, &[])
+    }
+
+    /// [`Self::start`] with extra environment (e.g. `APG_SECRET_KEY`).
+    pub fn start_with_env(
+        bin: &Path,
+        etcd: &[String],
+        prefix: &str,
+        node_id: &str,
+        data_dir: &Path,
+        env: &[(&str, &str)],
+    ) -> Apg {
         let mut a = Apg {
             node_id: node_id.into(),
             http: free_addr(),
@@ -51,6 +64,10 @@ impl Apg {
             bin: bin.into(),
             etcd: etcd.to_vec(),
             prefix: prefix.into(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
             child: None,
         };
         a.spawn();
@@ -84,6 +101,7 @@ impl Apg {
                 "APG_LOG_LEVEL",
                 std::env::var("CT_TEST_APG_LOG").unwrap_or_else(|_| "warn".into()),
             )
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)

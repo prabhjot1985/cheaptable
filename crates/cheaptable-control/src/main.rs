@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use anyhow::Context;
-use cheaptable_control::apg::{ApgConfig, UpstreamTls};
+use cheaptable_control::apg::{ApgConfig, UpstreamMaterial, UpstreamTls};
 use cheaptable_control::service::serve;
 use cheaptable_control::{Controller, ControllerConfig, ControllerHandle};
 use cheaptable_meta::{DEFAULT_ROOT, MetaStore};
@@ -83,8 +83,49 @@ struct Args {
     /// Local directory instead of S3 (dev/tests only).
     #[arg(long, env = "CT_OBJECT_STORE_DIR", conflicts_with = "s3_bucket")]
     object_store_dir: Option<std::path::PathBuf>,
+    /// The proxy's client certificate toward nodes (PEM, signed by the
+    /// internal CA). With --apg-client-key-file and APG_SECRET_KEY the
+    /// controller publishes it (the key sealed) and the internal CA, and the
+    /// proxy reaches nodes and controllers over mutual TLS.
+    #[arg(
+        long,
+        env = "CT_APG_CLIENT_CERT_FILE",
+        requires = "apg_client_key_file"
+    )]
+    apg_client_cert_file: Option<std::path::PathBuf>,
+    #[arg(
+        long,
+        env = "CT_APG_CLIENT_KEY_FILE",
+        requires = "apg_client_cert_file"
+    )]
+    apg_client_key_file: Option<std::path::PathBuf>,
+    /// The proxies' APG_SECRET_KEY (32 bytes, base64), to seal the key with.
+    #[arg(long, env = "APG_SECRET_KEY", hide_env_values = true)]
+    apg_secret_key: Option<String>,
     #[command(flatten)]
     obs: cheaptable_obs::ObsArgs,
+}
+
+/// The proxy's upstream mTLS material, when configured.
+fn upstream_material(args: &Args) -> anyhow::Result<Option<UpstreamMaterial>> {
+    let (Some(cert), Some(key)) = (&args.apg_client_cert_file, &args.apg_client_key_file) else {
+        return Ok(None);
+    };
+    let ca = args
+        .tls
+        .tls_ca
+        .as_ref()
+        .context("--apg-client-cert-file needs the internal CA (--tls-ca)")?;
+    let secret = args
+        .apg_secret_key
+        .as_deref()
+        .context("--apg-client-cert-file needs APG_SECRET_KEY to seal the key")?;
+    Ok(Some(UpstreamMaterial {
+        ca_pem: std::fs::read_to_string(ca).context("reading --tls-ca")?,
+        cert_pem: std::fs::read_to_string(cert).context("reading --apg-client-cert-file")?,
+        key_pem: std::fs::read_to_string(key).context("reading --apg-client-key-file")?,
+        secret_key: UpstreamMaterial::parse_secret_key(secret).map_err(anyhow::Error::msg)?,
+    }))
 }
 
 fn object_store(
@@ -165,10 +206,13 @@ async fn main() -> anyhow::Result<()> {
         a.base_domain_tls = args.apg_base_domain_tls.clone();
         a.proxy_count = args.apg_proxy_count.max(1);
         a.failover_wait_ms = args.apg_failover_wait_ms;
+        let material = upstream_material(&args)?;
         a.upstream = UpstreamTls {
-            enabled: args.apg_upstream_tls,
+            enabled: args.apg_upstream_tls || material.is_some(),
             ca_certificate: args.apg_upstream_ca.clone(),
             client_certificate: args.apg_client_cert.clone(),
+            server_name: cfg.tls.as_ref().map(|t| t.server_name().to_owned()),
+            material,
         };
         cfg.apg = Some(a);
     }

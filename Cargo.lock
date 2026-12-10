@@ -422,6 +422,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "cheaptable-core",
  "cheaptable-meta",
  "cheaptable-net",
@@ -431,6 +432,7 @@ dependencies = [
  "clap",
  "etcd-client",
  "futures",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

@@ -912,3 +912,86 @@ async fn noisy_tenant_does_not_raise_a_quiet_tenants_latency() {
     drop_prefix(&c, &prefix).await;
     c.shutdown().await;
 }
+
+/// apg → nodes and controllers over mutual TLS: the controller publishes the
+/// internal CA and the proxy's client certificate, its key sealed with the
+/// proxies' APG_SECRET_KEY.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_reaches_nodes_over_mutual_tls() {
+    use base64::Engine;
+    use cheaptable_control::apg::{UpstreamMaterial, UpstreamTls};
+    use cheaptable_integration_tests::pki::TestCa;
+    let Some(etcd) = etcd() else { return };
+    let Some(bin) = apg_bin() else { return };
+    let _serial = SERIAL.lock().await;
+    let ca = TestCa::new("cheaptable test CA");
+    let (cert_pem, key_pem) = ca.leaf("cheaptable-proxy");
+    let secret = [42u8; 32];
+    let secret_b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+    let prefix = format!("/ct-apg-test/{}/", uuid::Uuid::now_v7());
+    let mut c = Cluster::new(etcd.clone()).await;
+    c.tls = Some(ca.tls());
+    let (p, ca_pem) = (prefix.clone(), ca.ca_pem.clone());
+    c.controller_config = Box::new(move |id, endpoint| {
+        let mut cfg = ControllerConfig::new(id, endpoint);
+        cfg.reconcile_interval = Duration::from_millis(250);
+        cfg.election_ttl = Duration::from_secs(2);
+        let mut apg = ApgConfig::new(&p, BASE);
+        apg.base_domain_tls = "none".into();
+        apg.upstream = UpstreamTls {
+            enabled: true,
+            server_name: Some(cheaptable_net::DEFAULT_SERVER_NAME.into()),
+            material: Some(UpstreamMaterial {
+                ca_pem: ca_pem.clone(),
+                cert_pem: cert_pem.clone(),
+                key_pem: key_pem.clone(),
+                secret_key: secret,
+            }),
+            ..Default::default()
+        };
+        cfg.apg = Some(apg);
+        cfg
+    });
+    c.start_controller("ctl-1").await;
+    c.start_nodes(&["az-a"], 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let apg = Apg::start_with_env(
+        &bin,
+        &etcd,
+        &prefix,
+        "apg-1",
+        &dir.path().join("apg"),
+        &[("APG_SECRET_KEY", &secret_b64)],
+    );
+    create_tenant(&c, "acme", Default::default()).await;
+    let key = api_key(&c, "acme", pb::ApiKeyRole::TenantAdmin).await;
+    apg.wait_ready(Duration::from_secs(15)).await;
+
+    // Table management (proxy → controller) and data (proxy → node), both TLS.
+    let r = Rest::new(&apg, "acme", Some(&key));
+    until("create over mTLS", StatusCode::CREATED, || {
+        r.create_table("orders", 1, "NON_HA_SINGLE_NODE")
+    })
+    .await;
+    until("write over mTLS", StatusCode::OK, || {
+        r.upsert("orders", "p", "r", 5)
+    })
+    .await;
+    assert_eq!(r.get("orders", "p", "r").await, (StatusCode::OK, Some(5)));
+
+    // The key is in etcd only sealed.
+    let kv = c
+        .meta
+        .client()
+        .get(
+            format!("{prefix}resources/certificate/ct.upstream-client"),
+            None,
+        )
+        .await
+        .unwrap();
+    let stored = String::from_utf8_lossy(kv.kvs()[0].value()).into_owned();
+    assert!(stored.contains("key_ciphertext") && !stored.contains("PRIVATE KEY"));
+    drop(apg);
+    drop_prefix(&c, &prefix).await;
+    c.shutdown().await;
+}
