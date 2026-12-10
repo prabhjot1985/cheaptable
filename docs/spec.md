@@ -222,7 +222,7 @@ All persistent cluster state resides in the 3-node `etcd` Raft cluster under `/c
 * `RevokeApiKey(RevokeApiKeyReq { tenant_id, key_id })`
 * `GetTenantUsage(GetTenantUsageReq { tenant_id }) -> TenantUsageStats`
 
-*As built (M4):* gRPC service `cheaptable.v1.TenantAdmin` (`CreateTenant`, `GetTenant`, `ListTenants`, `UpdateTenant` (tier, status, quotas, JWT), `DeleteTenant` (refused while the tenant has tables), `CreateApiKey`, `RevokeApiKey`, `ListApiKeys`), and the matching `cheaptable-ctl` commands. Keys are `ct_live_<16 hex key_id>_<64 hex secret>`; only the SHA-256 of the whole key is stored. `GetTenantUsage` is not built yet.
+*As built (M4):* gRPC service `cheaptable.v1.TenantAdmin` (`CreateTenant`, `GetTenant`, `ListTenants`, `UpdateTenant` (tier, status, quotas, JWT), `DeleteTenant` (refused while the tenant has tables), `CreateApiKey`, `RevokeApiKey`, `ListApiKeys`), and the matching `cheaptable-ctl` commands. Keys are `ct_live_<16 hex key_id>_<64 hex secret>`; only the SHA-256 of the whole key is stored. `GetTenantUsage` returns, per table, the SST bytes, L0 SSTs and sorted runs read from each shard's SlateDB manifest (the controller needs `--s3-bucket` or `--object-store-dir`), with the tenant's effective quotas (`cheaptable-ctl tenant-usage`).
 
 #### C. Internal Node-to-Control-Plane RPCs (`ControlPlaneInternal`)
 * `RegisterNode(NodeSpec) -> { accepted, lease_ttl_sec, assigned_shards[] }`
@@ -257,8 +257,9 @@ When a Primary node's `etcd` lease (`/cheaptable/v1/nodes/<primary_id>`) expires
 * **No `PromoteShard` RPC or controller-driven tail reconciliation:** promotion is the etcd commit (`primary_node_id`, `ACTIVE`, route). The new primary replays its local WAL, appends an empty marker frame at `E + 1` and applies nothing until that marker reached a backup. It replicates its log to the others (resuming a backup whose last frame it shares, else resetting it to its S3 point), so a lagging member catches up from the new primary.
 * **Quorum before apply:** a frame reaches SlateDB (and so S3) only after the primary's and one backup's `fdatasync`; S3 never gets ahead of the log a failover would keep. A stale writer that SlateDB fences while no higher claim exists (an older primary of the same epoch range) reopens and replays instead of dropping its WAL.
 * **Reads** are served only while a backup confirmed the primary's epoch within the read lease (heartbeats every 100 ms).
-* **Healing** replaces a backup whose node has been down for `heal_grace` (30 s) with a node in its AZ when there is one; the new backup is reset to the primary's S3 point and copies the tail. The shard runs with one backup fewer until it caught up (follow-up: add first, then remove).
-* Non-HA shards still need a forced drain to leave a dead node (follow-up: automatic Non-HA failover from S3).
+* **Healing and drains add first, then remove.** A backup whose node has been down for `heal_grace` (30 s), or that is drained, is replaced by a node in its AZ when there is one. The new backup joins as a learner (`ShardRecord.joining`): the primary streams to it (reset to the primary's S3 point, then the tail), but it counts for neither the read lease nor failovers. Until the swap a frame is acknowledged only once the other backup has it, or both the leaving and the joining backup do (`max(B, min(X, L))`), so each acknowledged write is on a majority of both member sets. The primary reports the learner in `ShardReport.caught_up` once it holds everything acknowledged; the controller then swaps it in. A failover or primary move drops a joining backup, and healing adds one again.
+* **`ForceFailover`** (`ClusterAdmin`, `cheaptable-ctl force-failover`) moves an `ACTIVE` HA shard's primary to a chosen backup through the same fencing path (`failover_to` breaks the tie in its favour).
+* **Non-HA failover** is opt-in (`--non-ha-failover-sec`, off by default): once a Non-HA owner's node has been down that long, the controller moves its shards like a forced drain (`MOVING` at `E + 1`), and the new owner reopens them from S3. Otherwise a Non-HA shard leaves a dead node only by a forced drain.
 
 ---
 
@@ -423,8 +424,8 @@ flowchart LR
 * **TenantContext:** a `request_transformer` sets `x-ct-tenant: <tenant>` and overwrites any client value. The node refuses (`403`) a shard of another tenant, and the controller takes the tenant for table management from that header, ignoring the request body. `key_id` and `role` are not forwarded yet.
 * **Rate limits:** `rate_limit` per route (`max_rcu` on reads, `max_wcu` on writes, burst 2×), `concurrency_limit` (`max_concurrent_inflight`) and `bandwidth_limit` (`max_bytes_per_sec`), each divided by `proxy_count`. Over the limit the answer is `429`.
 * **WFQ on the node:** at most `max_inflight` (512) data-plane requests run at once. Beyond that they queue per tenant (`x-ct-tenant`) and are let in by start-time fair queueing (cost = 1 + body size / 64 KiB). In the unit test, a tenant flooding the node with 64 concurrent requests left another tenant's p99 under 4× the service time; with FIFO it was 97 ms (about 24×). Node-to-node and controller traffic bypasses it.
-* **Not yet:** per-tenant memtable and FoyerCache caps. `max_memtable_bytes` is stored, but nodes do not enforce it.
-* **Internal mTLS:** with `--tls-ca/--tls-cert/--tls-key`, the node and controller listeners require client certificates from the cluster CA, and controller→node and node→node calls present them. Certificates carry the service name `cheaptable.internal` (`--tls-server-name`), not host names. For apg to reach nodes over mTLS, its `ca_certificate` / `certificate` resources must be in its prefix (`CT_APG_UPSTREAM_*`). Distributing those is not automated yet.
+* **Memory caps:** a node keeps each tenant under `max_memtable_bytes` by flushing that tenant's largest shard early (only its writers wait). With `max_cache_bytes`, the tenant's shards on a node share a block cache of that size instead of the node's.
+* **Internal mTLS:** with `--tls-ca/--tls-cert/--tls-key`, the node and controller listeners require client certificates from the cluster CA, and controller→node and node→node calls present them. Certificates carry the service name `cheaptable.internal` (`--tls-server-name`), not host names. With `--apg-client-cert-file` / `--apg-client-key-file` and `APG_SECRET_KEY`, the controller publishes the cluster CA (`ca_certificate/ct.upstream-ca`) and the proxy's client certificate (`certificate/ct.upstream-client`, its key sealed AES-256-GCM in apg's `v1` format) into apg's prefix, and the services use `https` with the internal server name as SNI. Issuing those certificates on AWS is not automated yet.
 
 ---
 
@@ -633,6 +634,7 @@ cheaptable/
 * **Exit Criteria:**
   * Benchmark report confirms `< 5 ms` p50 / `< 12 ms` p99 HA writes, `< 3 ms` p99 hot reads, `< 35 ms` p99 cold S3 reads, `< 5 s` RTO, `0` RPO, and zero data corruption during concurrent active-writer + Spot compaction stress tests.
   * A fresh AWS account reaches a working cell with `make -C deploy/aws apply images deploy`, and a cell is torn down with `make -C deploy/aws destroy`.
+* **Status (as built):** `cheaptable-compactor` claims shards under an etcd lease and runs SlateDB compaction and GC for them (nodes with `--remote-compaction` leave both to it), with a TTL purge filter, and deletes the S3 prefixes of tables queued under `gc/` unless a checkpoint pins a shard. Node, controller and compactor serve Prometheus `/metrics` (WAL `fdatasync` latency, per-tenant requests, admission wait and bytes, HA quorum lag, SlateDB object-store calls and block-cache hits). `--otlp-endpoint` exports spans, and `traceparent` flows from the proxy through the node to the backups with each WAL frame. Controller mutations emit audit events (`--audit-log`). The AWS deployment and the benchmark report have not been run.
 
 #### M6: Backups, Snapshots & PITR — post-MVP (Weeks 19–22)
 * **Tasks:**
