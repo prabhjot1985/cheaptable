@@ -23,6 +23,7 @@
 #   VALUES    the values file (default: workloads/values.env)
 #   TEMPLATES the manifest templates (default: workloads/templates)
 #   IMAGE_TAG sets CHEAPTABLE_TAG; vX.Y.Z or dev-<git sha>
+#   BINARIES  images to build (default: node, control, compactor)
 #   VALKVORK  the valkvork CLI (default: on PATH, else ../../../valkvork/target/*/valkvork)
 #
 # Another Terraform root with the same `deploy` output can reuse this script
@@ -38,7 +39,7 @@ VALUES="${VALUES:-$HERE/workloads/values.env}"
 TEMPLATES="${TEMPLATES:-$HERE/workloads/templates}"
 TIMEOUT="${TIMEOUT:-600}"
 LOCAL_PORT="${LOCAL_PORT:-50052}"
-BINARIES="cheaptable-node cheaptable-control cheaptable-compactor"
+BINARIES="${BINARIES:-cheaptable-node cheaptable-control cheaptable-compactor}"
 
 die() { echo "error: $*" >&2; exit 1; }
 command="${1:-}"; shift || true
