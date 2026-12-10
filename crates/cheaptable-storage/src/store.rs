@@ -50,6 +50,7 @@ use slatedb::object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, Pu
 use slatedb::{CompactorBuilder, Db, WriteBatch};
 use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::cache_id;
 use crate::compaction::TtlPurge;
@@ -168,7 +169,14 @@ struct Open {
     /// Last applied position; the lock also serialises applies into LSN order.
     applied: Mutex<Position>,
     flusher: JoinHandle<()>,
+    /// Stops the age flusher between flushes: aborting it mid-`flush()` can
+    /// leave SlateDB's own close flush waiting forever.
+    stop_flusher: CancellationToken,
 }
+
+/// How long closing SlateDB may take before the close fails (and the caller
+/// retries or reports it) instead of hanging the shard's release.
+const DB_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Handle to one shard's embedded SlateDB instance.
 pub struct ShardStore {
@@ -516,12 +524,19 @@ impl ShardStore {
         let Some(open) = g.take() else {
             return Ok(());
         };
-        open.flusher.abort();
+        // Let an in-flight age flush finish, then stop the task.
+        open.stop_flusher.cancel();
+        let _ = open.flusher.await;
         self.dirty_since_ms.store(0, Ordering::Release);
         self.unflushed_bytes.store(0, Ordering::Relaxed);
         tracing::debug!(prefix = %self.prefix, "parking shard");
-        let r = open.db.close().await;
-        self.check(r).await
+        match tokio::time::timeout(DB_CLOSE_TIMEOUT, open.db.close()).await {
+            Ok(r) => self.check(r).await,
+            Err(_) => {
+                tracing::error!(prefix = %self.prefix, "closing SlateDB timed out");
+                Err(StorageError::CloseTimeout)
+            }
+        }
     }
 
     /// Parks the shard if it has been idle for `idle_park_after`. Returns whether it
@@ -671,8 +686,10 @@ impl ShardStore {
             }
         };
         tracing::debug!(prefix = %self.prefix, ?applied, "opened shard");
+        let stop_flusher = CancellationToken::new();
         let flusher = tokio::spawn(age_flusher(
             db.clone(),
+            stop_flusher.clone(),
             Arc::clone(&self.dirty_since_ms),
             Arc::clone(&self.unflushed_bytes),
             self.clock,
@@ -682,6 +699,7 @@ impl ShardStore {
             db,
             applied: Mutex::new(applied),
             flusher,
+            stop_flusher,
         })
     }
 }
@@ -715,6 +733,7 @@ fn range_is_empty(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
 /// The size trigger is SlateDB's own `l0_sst_size_bytes`.
 async fn age_flusher(
     db: Db,
+    stop: CancellationToken,
     dirty_since_ms: Arc<AtomicU64>,
     unflushed_bytes: Arc<AtomicU64>,
     clock: Instant,
@@ -725,7 +744,11 @@ async fn age_flusher(
     let mut t = tokio::time::interval(tick);
     t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        t.tick().await;
+        // Stops only between flushes, never inside one.
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = t.tick() => {}
+        }
         let since = dirty_since_ms.load(Ordering::Acquire);
         let now = clock.elapsed().as_millis() as u64;
         if since == 0 || now.saturating_sub(since) < age_ms {

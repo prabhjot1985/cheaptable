@@ -14,10 +14,14 @@
 //! claim, and manifest compare-and-swap keeps every L0 a writer flushed in the
 //! meantime.
 //!
+//! A shard is maintained until its record is gone, `DELETING` included: a
+//! node closing a deleted table's shard flushes once more, and with
+//! `l0_max_ssts` L0s that flush waits for a compaction.
+//!
 //! # Deleted tables
 //! When a table is deleted (or its creation failed), the controller queues
 //! its S3 prefix under `gc/<table_id>` once every node released its shards.
-//! A compactor claims the record (`compactors/gc/<table_id>`), waits out
+//! Once no compactor still maintains one of its shards, a compactor claims the record (`compactors/gc/<table_id>`), waits out
 //! `table_gc_grace` after the deletion, and then, per shard:
 //! * if a checkpoint pins the shard (a live backup, or a table cloned from
 //!   it; [`cheaptable_storage::compaction::is_pin`]), keeps the shard and lets SlateDB's garbage collector drop only
@@ -32,9 +36,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cheaptable_meta::{
-    CompactorClaim, GcRecord, MetaError, MetaStore, ShardRecord, ShardState, now_ms,
-};
+use cheaptable_meta::{CompactorClaim, GcRecord, MetaError, MetaStore, ShardRecord, now_ms};
 use cheaptable_storage::compaction::{is_pin, shard_admin};
 use cheaptable_storage::{MaintenanceConfig, run_shard_maintenance, shard_prefix};
 use futures::{StreamExt, TryStreamExt};
@@ -211,15 +213,13 @@ impl Compactor {
             let _ = self.meta.delete(&r.claim_key).await;
         }
 
-        // Gone or being deleted: stop.
+        // Gone: stop. A `DELETING` shard is still maintained until every node
+        // released it (then the controller deletes its record): a node closing
+        // it flushes, and at `l0_max_ssts` that flush waits for a compaction.
         let gone: Vec<ShardKey> = self
             .running
             .keys()
-            .filter(|k| {
-                shards
-                    .get(*k)
-                    .is_none_or(|s| s.state == ShardState::Deleting)
-            })
+            .filter(|k| !shards.contains_key(*k))
             .cloned()
             .collect();
         for k in gone {
@@ -243,10 +243,7 @@ impl Compactor {
             if self.running.len() >= self.cfg.max_shards {
                 break;
             }
-            if s.state == ShardState::Deleting
-                || self.running.contains_key(k)
-                || self.backoff.contains_key(k)
-            {
+            if self.running.contains_key(k) || self.backoff.contains_key(k) {
                 continue;
             }
             let claim_key = keys.compactor_shard(&k.0, k.1);
@@ -299,6 +296,18 @@ impl Compactor {
             let g = &rec.value;
             if now_ms() < g.deleted_at_ms.saturating_add(grace_ms)
                 || self.gc_backoff.contains_key(&g.table_id)
+            {
+                continue;
+            }
+            // A compactor (this one or another) still maintaining one of the
+            // table's shards would write into the prefix being deleted; its
+            // next scan finds the shard gone and drops the claim.
+            let maintained = format!("{}shards/{}/", keys.compactors(), g.table_id);
+            if !self
+                .meta
+                .list::<CompactorClaim>(&maintained)
+                .await?
+                .is_empty()
             {
                 continue;
             }
