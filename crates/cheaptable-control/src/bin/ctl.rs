@@ -79,9 +79,12 @@ struct QuotaArgs {
     max_bytes_per_sec: Option<u64>,
     #[arg(long)]
     max_concurrent_inflight: Option<u32>,
-    /// Unflushed bytes per node for the tenant (recorded; enforced by nodes later).
+    /// Unflushed bytes per node for the tenant; past it the node flushes early.
     #[arg(long)]
     max_memtable_bytes: Option<u64>,
+    /// A block cache of this size of the tenant's own on each node.
+    #[arg(long)]
+    max_cache_bytes: Option<u64>,
 }
 
 impl QuotaArgs {
@@ -94,6 +97,7 @@ impl QuotaArgs {
             max_bytes_per_sec: self.max_bytes_per_sec,
             max_concurrent_inflight: self.max_concurrent_inflight,
             max_memtable_bytes: self.max_memtable_bytes,
+            max_cache_bytes: self.max_cache_bytes,
         }
     }
 
@@ -105,6 +109,7 @@ impl QuotaArgs {
             || self.max_bytes_per_sec.is_some()
             || self.max_concurrent_inflight.is_some()
             || self.max_memtable_bytes.is_some()
+            || self.max_cache_bytes.is_some()
     }
 }
 
@@ -325,7 +330,7 @@ fn print_tenant(t: &pb::Tenant) {
     let q = t.quotas.unwrap_or_default();
     let lim = |name: &str, v: Option<u64>| v.map(|v| format!(" {name}={v}")).unwrap_or_default();
     println!(
-        "{}  {:?}  {:?}  host={}{}{}{}{}{}{}{}{}",
+        "{}  {:?}  {:?}  host={}{}{}{}{}{}{}{}{}{}",
         t.tenant_id,
         t.tier(),
         t.status(),
@@ -344,6 +349,7 @@ fn print_tenant(t: &pb::Tenant) {
             q.max_concurrent_inflight.map(u64::from)
         ),
         lim("max_memtable_bytes", q.max_memtable_bytes),
+        lim("max_cache_bytes", q.max_cache_bytes),
         t.jwt
             .as_ref()
             .map(|j| format!(" jwt_issuer={}", j.issuer))

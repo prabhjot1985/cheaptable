@@ -186,6 +186,8 @@ pub struct ShardStore {
     last_access_ms: AtomicU64,
     /// Clock ms of the oldest write not yet flushed by the age flusher; 0 = clean.
     dirty_since_ms: Arc<AtomicU64>,
+    /// Approximate bytes applied since the last flush (per-tenant MemTable caps).
+    unflushed_bytes: Arc<AtomicU64>,
 }
 
 impl ShardStore {
@@ -208,6 +210,7 @@ impl ShardStore {
             clock: Instant::now(),
             last_access_ms: AtomicU64::new(0),
             dirty_since_ms: Arc::new(AtomicU64::new(0)),
+            unflushed_bytes: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -319,6 +322,11 @@ impl ShardStore {
         &self.config
     }
 
+    /// Approximate bytes written since the last flush to S3 (the MemTable).
+    pub fn unflushed_bytes(&self) -> u64 {
+        self.unflushed_bytes.load(Ordering::Relaxed)
+    }
+
     /// Fenced by a writer that holds no higher claim (see the module docs).
     pub fn is_superseded(&self) -> bool {
         self.superseded.load(Ordering::Acquire)
@@ -364,18 +372,27 @@ impl ShardStore {
             });
         }
         let mut batch = WriteBatch::new();
+        let mut bytes = 0usize;
         for m in mutations {
             match m {
                 Mutation::Put { pk, rk, value } => {
-                    batch.put(encode_key(pk, rk)?, encode_value(value)?);
+                    let (k, v) = (encode_key(pk, rk)?, encode_value(value)?);
+                    bytes += k.len() + v.len();
+                    batch.put(k, v);
                 }
                 Mutation::Merge { pk, rk, operand } => {
-                    batch.merge(
+                    let (k, v) = (
                         encode_key(pk, rk)?,
                         encode_ops(std::slice::from_ref(operand))?,
                     );
+                    bytes += k.len() + v.len();
+                    batch.merge(k, v);
                 }
-                Mutation::Delete { pk, rk } => batch.delete(encode_key(pk, rk)?),
+                Mutation::Delete { pk, rk } => {
+                    let k = encode_key(pk, rk)?;
+                    bytes += k.len();
+                    batch.delete(k);
+                }
             }
         }
         batch.put(APPLIED_POSITION_KEY, pos.encode());
@@ -385,6 +402,8 @@ impl ShardStore {
             .await;
         self.check(r).await?;
         *applied = pos;
+        self.unflushed_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         let _ = self.dirty_since_ms.compare_exchange(
             0,
             self.now_ms().max(1),
@@ -486,6 +505,7 @@ impl ShardStore {
         let open = self.open_guard().await?;
         let pos = *open.applied.lock().await;
         self.dirty_since_ms.store(0, Ordering::Release);
+        self.unflushed_bytes.store(0, Ordering::Relaxed);
         self.check(open.db.flush().await).await?;
         Ok(pos)
     }
@@ -498,6 +518,7 @@ impl ShardStore {
         };
         open.flusher.abort();
         self.dirty_since_ms.store(0, Ordering::Release);
+        self.unflushed_bytes.store(0, Ordering::Relaxed);
         tracing::debug!(prefix = %self.prefix, "parking shard");
         let r = open.db.close().await;
         self.check(r).await
@@ -653,6 +674,7 @@ impl ShardStore {
         let flusher = tokio::spawn(age_flusher(
             db.clone(),
             Arc::clone(&self.dirty_since_ms),
+            Arc::clone(&self.unflushed_bytes),
             self.clock,
             self.config.memtable_flush_age,
         ));
@@ -691,7 +713,13 @@ fn range_is_empty(lo: &Bound<Vec<u8>>, hi: &Bound<Vec<u8>>) -> bool {
 
 /// Flushes the MemTable once its oldest unflushed write is `age` old (FR-3.2).
 /// The size trigger is SlateDB's own `l0_sst_size_bytes`.
-async fn age_flusher(db: Db, dirty_since_ms: Arc<AtomicU64>, clock: Instant, age: Duration) {
+async fn age_flusher(
+    db: Db,
+    dirty_since_ms: Arc<AtomicU64>,
+    unflushed_bytes: Arc<AtomicU64>,
+    clock: Instant,
+    age: Duration,
+) {
     let tick = (age / 4).max(Duration::from_millis(10));
     let age_ms = age.as_millis() as u64;
     let mut t = tokio::time::interval(tick);
@@ -704,6 +732,7 @@ async fn age_flusher(db: Db, dirty_since_ms: Arc<AtomicU64>, clock: Instant, age
             continue;
         }
         dirty_since_ms.store(0, Ordering::Release);
+        unflushed_bytes.store(0, Ordering::Relaxed);
         if let Err(e) = db.flush().await {
             if matches!(e.kind(), slatedb::ErrorKind::Closed(_)) {
                 return;

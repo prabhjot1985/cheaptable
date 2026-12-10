@@ -34,6 +34,7 @@ fn quotas(q: Option<&pb::TenantQuotas>) -> Quotas {
         max_bytes_per_sec: q.max_bytes_per_sec,
         max_concurrent_inflight: q.max_concurrent_inflight,
         max_memtable_bytes: q.max_memtable_bytes,
+        max_cache_bytes: q.max_cache_bytes,
     })
     .unwrap_or_default()
 }
@@ -88,6 +89,7 @@ pub fn tenant_pb(t: &TenantRecord, endpoint_host: String) -> pb::Tenant {
             max_bytes_per_sec: q.max_bytes_per_sec,
             max_concurrent_inflight: q.max_concurrent_inflight,
             max_memtable_bytes: q.max_memtable_bytes,
+            max_cache_bytes: q.max_cache_bytes,
         }),
         kms_key_arn: t.kms_key_arn.clone().unwrap_or_default(),
         jwt: t.jwt.as_ref().map(|j| pb::JwtConfig {

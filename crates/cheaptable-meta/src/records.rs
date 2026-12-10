@@ -201,6 +201,10 @@ pub struct Quotas {
     /// node flushes the tenant's largest shard to S3 early.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_memtable_bytes: Option<u64>,
+    /// A block cache of this size of the tenant's own on each node, instead
+    /// of the node's shared one (applies when a shard opens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -355,6 +359,12 @@ pub struct ShardRecord {
     pub wal_sync: WalSync,
     pub default_ttl_sec: u64,
     pub idle_park_after_seconds: u64,
+    /// The tenant's per-node MemTable cap ([`Quotas::max_memtable_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_memtable_bytes: Option<u64>,
+    /// The tenant's own block cache size ([`Quotas::max_cache_bytes`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cache_bytes: Option<u64>,
 }
 
 impl ShardRecord {
@@ -473,6 +483,8 @@ mod tests {
             wal_sync: WalSync::Fsync,
             default_ttl_sec: 0,
             idle_park_after_seconds: 300,
+            max_memtable_bytes: None,
+            max_cache_bytes: None,
         }
     }
 

@@ -690,4 +690,48 @@ impl<'a> Router<'a> {
             Err(s) => Err(s),
         }
     }
+
+    /// Upserts an entity with one string property `s`.
+    pub async fn upsert_props(&self, pk: &str, rk: &str, s: &str) -> Result<(), tonic::Status> {
+        self.call(pk, |mut c, route| async move {
+            let mut e = entity(pk, rk, 0);
+            e.properties.insert(
+                "s".into(),
+                pb::PropertyValue {
+                    value: Some(pb::property_value::Value::StringValue(s.to_owned())),
+                },
+            );
+            c.upsert(pb::WriteEntityRequest {
+                tenant: tenant(&self.tenant),
+                route: Some(route),
+                entity: Some(e),
+                if_match: None,
+                upsert_mode: 0,
+            })
+            .await
+            .map(|_| ())
+        })
+        .await
+    }
+
+    /// Whether the entity exists.
+    pub async fn get_raw(&self, pk: &str, rk: &str) -> Result<bool, tonic::Status> {
+        let r = self
+            .call(pk, |mut c, route| async move {
+                c.get_entity(pb::GetEntityRequest {
+                    tenant: tenant(&self.tenant),
+                    route: Some(route),
+                    partition_key: pk.into(),
+                    row_key: rk.into(),
+                    select: vec![],
+                })
+                .await
+            })
+            .await;
+        match r {
+            Ok(r) => Ok(r.into_inner().entity.is_some()),
+            Err(s) if s.code() == Code::NotFound => Ok(false),
+            Err(s) => Err(s),
+        }
+    }
 }

@@ -112,8 +112,10 @@ struct Parts {
     epoch: u64,
     sync: WalSync,
     default_ttl_ms: u64,
+    cache_bytes: Option<u64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spec_parts(
     tenant_id: &str,
     table_name: &str,
@@ -122,6 +124,7 @@ fn spec_parts(
     epoch: u64,
     sync: WalSync,
     default_ttl_ms: u64,
+    cache_bytes: Option<u64>,
 ) -> Parts {
     Parts {
         tenant_id: tenant_id.to_owned(),
@@ -131,6 +134,7 @@ fn spec_parts(
         epoch,
         sync,
         default_ttl_ms,
+        cache_bytes,
     }
 }
 
@@ -147,6 +151,8 @@ pub struct ShardSpec {
     pub wal_config: WalConfig,
     /// HA primary: replicate to these backups.
     pub ha: Option<HaSpec>,
+    /// The tenant's own block cache size, if it has one (kept for reopens).
+    pub cache_bytes: Option<u64>,
 }
 
 /// What an HA primary needs beyond a Non-HA owner.
@@ -175,6 +181,8 @@ pub struct RecoveryInfo {
 }
 
 pub struct Shard {
+    /// The tenant's own block cache size, if any.
+    cache_bytes: Option<u64>,
     pub tenant_id: String,
     pub table_name: String,
     pub table_id: String,
@@ -237,6 +245,7 @@ impl Shard {
                     spec.epoch,
                     spec.sync,
                     spec.default_ttl_ms,
+                    spec.cache_bytes,
                 ),
                 ha,
                 store,
@@ -272,6 +281,7 @@ impl Shard {
             ?recovery, next_lsn = rec.next_lsn, wal = wal.backend(), "shard recovered"
         );
         Ok(Arc::new(Shard {
+            cache_bytes: spec.cache_bytes,
             tenant_id: spec.tenant_id,
             table_name: spec.table_name,
             table_id: spec.table_id,
@@ -359,6 +369,7 @@ impl Shard {
         tracing::info!(table = %p.table_id, shard = p.range.shard_id, epoch = p.epoch,
             ?recovery, marker, wal = wal.backend(), "HA primary opened; replicating its tail");
         let shard = Arc::new(Shard {
+            cache_bytes: p.cache_bytes,
             tenant_id: p.tenant_id,
             table_name: p.table_name,
             table_id: p.table_id,
@@ -495,6 +506,7 @@ impl Shard {
             default_ttl_ms: self.default_ttl_ms(),
             idle_park_after: Some(self.store.config().idle_park_after),
             replicas: self.repl.as_ref().map(|r| r.replicas()),
+            cache_bytes: self.cache_bytes,
         }
     }
 

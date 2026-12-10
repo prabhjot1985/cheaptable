@@ -115,8 +115,15 @@ impl Core {
         // Run in its own task: once a frame is queued it must be applied even if the
         // client goes away, or later writes would wait on the LSN forever.
         // It stays in the request's span (and trace).
+        let node = Arc::clone(&self.node);
         let task = tokio::spawn(
-            async move { shard.write(ops, egt).await }.instrument(tracing::Span::current()),
+            async move {
+                let r = shard.write(ops, egt).await;
+                // Past its MemTable cap, the tenant's writers wait for a flush.
+                node.enforce_memtable_cap(&shard.tenant_id).await;
+                r
+            }
+            .instrument(tracing::Span::current()),
         );
         match tokio::time::timeout(self.node.options().write_timeout, task).await {
             Ok(r) => r.map_err(|e| NodeError::Unavailable(format!("write task failed: {e}")))?,

@@ -5,7 +5,7 @@ import { PageHead, Tabs } from "../shared/shell";
 import { Button, Card, Code, ConfirmModal, Empty, ErrorBox, Field, HealthTag, IconButton, Loading, Modal, Tag, useToast } from "../shared/ui";
 import { ApiKey, HealthSummary, KeysTable, MintKeyModal, Shard, ShardTable } from "../shared/widgets";
 
-type Quotas = Partial<Record<"max_tables" | "max_shards" | "max_wcu" | "max_rcu" | "max_bytes_per_sec" | "max_concurrent_inflight" | "max_memtable_bytes", number | null>>;
+type Quotas = Partial<Record<"max_tables" | "max_shards" | "max_wcu" | "max_rcu" | "max_bytes_per_sec" | "max_concurrent_inflight" | "max_memtable_bytes" | "max_cache_bytes", number | null>>;
 type Tenant = { tenant_id: string; tier: string; status: string; quotas: Quotas; created_at_ms: number; updated_at_ms: number; endpoint: string | null; tables?: number; keys?: number };
 type Table = { table_name: string; table_id: string; durability_mode: string; shard_count: number; status: string; default_ttl_sec: number; created_at_ms: number; error?: string | null; health: string; shard_health: Record<string, number> };
 
@@ -18,6 +18,7 @@ const QUOTA_FIELDS: [keyof Quotas, string, string][] = [
   ["max_bytes_per_sec", "Bytes / s", "fleet-wide"],
   ["max_concurrent_inflight", "Concurrent requests", ""],
   ["max_memtable_bytes", "Memtable bytes / node", ""],
+  ["max_cache_bytes", "Own block cache bytes / node", ""],
 ];
 
 function QuotaInputs({ value, onChange }: { value: Record<string, string>; onChange: (v: Record<string, string>) => void }) {

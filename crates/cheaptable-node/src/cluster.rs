@@ -487,6 +487,7 @@ fn params(r: &ShardRecord) -> ShardParams {
         default_ttl_ms: r.default_ttl_sec.saturating_mul(1000),
         idle_park_after: Some(Duration::from_secs(r.idle_park_after_seconds)),
         replicas: r.ha_mode.is_ha().then(|| r.replicas.clone()),
+        cache_bytes: r.max_cache_bytes,
     }
 }
 
@@ -780,6 +781,9 @@ async fn reconcile(s: &Arc<Shared>, local: &mut Local) {
                 report(s, local, key, failed_report(me, key, r.epoch, role, &why)).await;
             }
             continue;
+        }
+        if r.role_of(me).is_some_and(|role| role != Role::Backup) {
+            node.set_memtable_cap(&r.tenant_id, r.max_memtable_bytes);
         }
         if let Some(sh) = node.shard(&key.0, key.1) {
             // Settings that apply live.

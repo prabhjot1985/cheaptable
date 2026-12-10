@@ -123,6 +123,9 @@ message TenantQuotas {
   optional uint64 max_bytes_per_sec = 5;
   optional uint32 max_concurrent_inflight = 6;
   optional uint64 max_memtable_bytes = 7;
+  // Block cache (RAM) the tenant's shards get on a node, of their own: they
+  // neither evict nor are evicted by other tenants. Applies when a shard opens.
+  optional uint64 max_cache_bytes = 8;
 }
 
 // Bearer tokens from the tenant's identity provider; the role_claim names

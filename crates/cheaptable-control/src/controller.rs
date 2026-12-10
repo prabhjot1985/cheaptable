@@ -541,6 +541,14 @@ impl Controller {
                     wal_sync: table.wal_sync(),
                     default_ttl_sec: table.default_ttl_sec,
                     idle_park_after_seconds: table.idle_park_after_seconds,
+                    max_memtable_bytes: tenant
+                        .quotas
+                        .max_memtable_bytes
+                        .or(self.cfg.default_quotas.max_memtable_bytes),
+                    max_cache_bytes: tenant
+                        .quotas
+                        .max_cache_bytes
+                        .or(self.cfg.default_quotas.max_cache_bytes),
                 };
                 (keys.shard(&table_id, r.shard_id), rec)
             })
@@ -1129,6 +1137,16 @@ impl Controller {
             let mut s = v.value.clone();
             s.default_ttl_sec = tr.default_ttl_sec;
             s.idle_park_after_seconds = tr.idle_park_after_seconds;
+            s.max_memtable_bytes = st
+                .tenants
+                .get(&tr.tenant_id)
+                .and_then(|t| t.quotas.max_memtable_bytes)
+                .or(self.cfg.default_quotas.max_memtable_bytes);
+            s.max_cache_bytes = st
+                .tenants
+                .get(&tr.tenant_id)
+                .and_then(|t| t.quotas.max_cache_bytes)
+                .or(self.cfg.default_quotas.max_cache_bytes);
             if s.state == ShardState::Creating {
                 s.state = ShardState::Active;
             }

@@ -17,6 +17,7 @@ use cheaptable_core::shard::{ShardRange, split_ranges};
 use cheaptable_storage::{ShardStore, ShardStoreConfig, shard_prefix};
 use cheaptable_wal::WalConfig;
 use slatedb::db_cache::DbCache;
+use slatedb::db_cache::foyer::{FoyerCache, FoyerCacheOptions};
 use slatedb::object_store::ObjectStore;
 use tokio::task::JoinHandle;
 
@@ -81,6 +82,8 @@ pub struct ShardParams {
     pub idle_park_after: Option<Duration>,
     /// HA primary: its backups. `None`: Non-HA owner.
     pub replicas: Option<Vec<String>>,
+    /// The tenant's own block cache size; `None`: the node's shared cache.
+    pub cache_bytes: Option<u64>,
 }
 
 type ShardKey = (String, u32);
@@ -106,7 +109,15 @@ pub struct Node {
     /// refused at once instead of waiting for a reopen that will not come.
     closed: Mutex<HashMap<ShardKey, u64>>,
     admission: Arc<crate::admission::Admission>,
+    /// Per-tenant MemTable caps (bytes), and one flusher per tenant at a time.
+    memtable_caps: Mutex<HashMap<String, u64>>,
+    /// Tenants' own block caches (`max_cache_bytes`), by tenant.
+    tenant_caches: Mutex<HashMap<String, TenantCache>>,
+    cap_flushes: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
+
+/// A tenant's own block cache and its size in bytes.
+type TenantCache = (u64, Arc<dyn DbCache>);
 
 /// A released shard is not opened below `epoch`, unless a read of etcd that
 /// started after `at + hold` still assigns it below `epoch`: the controller
@@ -150,6 +161,9 @@ impl Node {
             release_floor: Mutex::new(HashMap::new()),
             opened: tokio::sync::watch::Sender::new(0),
             admission: crate::admission::Admission::new(max_inflight),
+            memtable_caps: Mutex::new(HashMap::new()),
+            tenant_caches: Mutex::new(HashMap::new()),
+            cap_flushes: Mutex::new(HashMap::new()),
             closed: Mutex::new(HashMap::new()),
         });
         node.spawn_maintenance(every);
@@ -182,6 +196,7 @@ impl Node {
                     default_ttl_ms: t.default_ttl_ms(),
                     idle_park_after: t.idle_park_after(),
                     replicas: None,
+                    cache_bytes: None,
                 };
                 node.open_shard(params)
                     .await
@@ -352,6 +367,97 @@ impl Node {
     }
 
     /// Fair admission of data-plane requests across tenants.
+    /// The block cache for a shard of `tenant`: its own one of `bytes` (spec
+    /// §8.3; RAM, shared by its shards on this node), else the node's.
+    fn cache_for(&self, tenant: &str, bytes: Option<u64>) -> Option<Arc<dyn DbCache>> {
+        let Some(bytes) = bytes else {
+            return self.cache.clone();
+        };
+        let mut caches = self.tenant_caches.lock().unwrap();
+        match caches.get(tenant) {
+            // A resized cap takes effect for shards opened from now on.
+            Some((b, c)) if *b == bytes => Some(Arc::clone(c)),
+            _ => {
+                let c: Arc<dyn DbCache> = Arc::new(FoyerCache::new_with_opts(FoyerCacheOptions {
+                    max_capacity: bytes,
+                    ..FoyerCacheOptions::default()
+                }));
+                caches.insert(tenant.to_owned(), (bytes, Arc::clone(&c)));
+                Some(c)
+            }
+        }
+    }
+
+    /// Size of `tenant`'s own block cache on this node, if it has one.
+    pub fn tenant_cache_bytes(&self, tenant: &str) -> Option<u64> {
+        self.tenant_caches
+            .lock()
+            .unwrap()
+            .get(tenant)
+            .map(|(b, _)| *b)
+    }
+
+    /// Sets (or with `None` lifts) `tenant`'s MemTable cap on this node.
+    pub fn set_memtable_cap(&self, tenant: &str, cap: Option<u64>) {
+        let mut caps = self.memtable_caps.lock().unwrap();
+        match cap {
+            Some(c) => caps.insert(tenant.to_owned(), c),
+            None => caps.remove(tenant),
+        };
+    }
+
+    /// Unflushed bytes `tenant`'s shards hold on this node.
+    pub fn tenant_unflushed_bytes(&self, tenant: &str) -> u64 {
+        self.shards()
+            .iter()
+            .filter(|s| s.tenant_id == tenant)
+            .map(|s| s.store().unflushed_bytes())
+            .sum()
+    }
+
+    /// Keeps `tenant` under its MemTable cap (spec §8.3): while its shards
+    /// hold more unflushed bytes than the cap, flushes the largest to S3.
+    /// The tenant's writers wait for that; other tenants are not affected.
+    pub async fn enforce_memtable_cap(&self, tenant: &str) {
+        let Some(cap) = self.memtable_caps.lock().unwrap().get(tenant).copied() else {
+            return;
+        };
+        if self.tenant_unflushed_bytes(tenant) <= cap {
+            return;
+        }
+        let lock = Arc::clone(
+            self.cap_flushes
+                .lock()
+                .unwrap()
+                .entry(tenant.to_owned())
+                .or_default(),
+        );
+        let _one = lock.lock().await;
+        loop {
+            let mut shards: Vec<_> = self
+                .shards()
+                .into_iter()
+                .filter(|s| s.tenant_id == tenant)
+                .map(|s| (s.store().unflushed_bytes(), s))
+                .collect();
+            let total: u64 = shards.iter().map(|(b, _)| b).sum();
+            if total <= cap {
+                return;
+            }
+            shards.sort_by_key(|(b, _)| std::cmp::Reverse(*b));
+            let Some((bytes, largest)) = shards.into_iter().next().filter(|(b, _)| *b > 0) else {
+                return;
+            };
+            metrics::CAP_FLUSHES.with_label_values(&[tenant]).inc();
+            tracing::debug!(tenant, table = %largest.table_id, shard = largest.shard_id(),
+                bytes, cap, "MemTable cap reached: flushing early");
+            if let Err(e) = largest.store().flush().await {
+                tracing::warn!(tenant, error = %e, "MemTable cap flush failed");
+                return;
+            }
+        }
+    }
+
     pub fn admission(&self) -> &Arc<crate::admission::Admission> {
         &self.admission
     }
@@ -426,7 +532,7 @@ impl Node {
         let store = ShardStore::new(
             Arc::clone(&self.object_store),
             shard_prefix(&p.tenant_id, &p.table_id, p.range.shard_id),
-            self.cache.clone(),
+            self.cache_for(&p.tenant_id, p.cache_bytes),
             store_config,
         )
         .with_epoch(p.epoch);
@@ -453,6 +559,7 @@ impl Node {
             wal_dir: self.wal_dir(&key.0, key.1),
             wal_config: self.opts.wal_config.clone(),
             ha,
+            cache_bytes: p.cache_bytes,
         };
         let shard = Shard::open(spec, store).await?;
         let (inserted, released) = {
@@ -720,6 +827,7 @@ mod tests {
             default_ttl_ms: 0,
             idle_park_after: None,
             replicas: None,
+            cache_bytes: None,
         }
     }
 
@@ -765,4 +873,19 @@ mod tests {
         assert!(node.shard("tbl", 0).is_some());
         node.shutdown().await.unwrap();
     }
+}
+
+mod metrics {
+    use std::sync::LazyLock;
+
+    use cheaptable_obs::metrics::counter_vec;
+    use cheaptable_obs::metrics::prometheus::IntCounterVec;
+
+    pub static CAP_FLUSHES: LazyLock<IntCounterVec> = LazyLock::new(|| {
+        counter_vec(
+            "ct_memtable_cap_flushes_total",
+            "Early flushes because a tenant reached its MemTable cap on this node",
+            &["tenant"],
+        )
+    });
 }

@@ -373,6 +373,7 @@ pub(crate) struct QuotasBody {
     max_bytes_per_sec: Option<u64>,
     max_concurrent_inflight: Option<u32>,
     max_memtable_bytes: Option<u64>,
+    max_cache_bytes: Option<u64>,
 }
 
 impl QuotasBody {
@@ -385,6 +386,7 @@ impl QuotasBody {
             max_bytes_per_sec: self.max_bytes_per_sec,
             max_concurrent_inflight: self.max_concurrent_inflight,
             max_memtable_bytes: self.max_memtable_bytes,
+            max_cache_bytes: self.max_cache_bytes,
         }
     }
 }
