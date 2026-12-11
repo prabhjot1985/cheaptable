@@ -1,5 +1,12 @@
 # CheapTable
 
+[![CI](https://github.com/prabhjot1985/cheaptable/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/prabhjot1985/cheaptable/actions/workflows/ci.yml)
+[![Release](https://github.com/prabhjot1985/cheaptable/actions/workflows/release.yml/badge.svg)](https://github.com/prabhjot1985/cheaptable/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/prabhjot1985/cheaptable?sort=semver)](https://github.com/prabhjot1985/cheaptable/releases/latest)
+[![Latest tag](https://img.shields.io/github/v/tag/prabhjot1985/cheaptable?sort=semver&label=tag)](https://github.com/prabhjot1985/cheaptable/tags)
+[![Docker Hub](https://img.shields.io/docker/v/prabhjot1985/cheaptable-node?sort=semver&label=docker%20hub)](https://hub.docker.com/u/prabhjot1985)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
+
 Multi-tenant, S3-backed, partitioned key-value store — Azure Table Storage semantics at
 object-storage economics, with sub-10 ms durable writes.
 
@@ -9,6 +16,17 @@ object-storage economics, with sub-10 ms durable writes.
 * **Edge:** [`valkv-apg`](https://github.com/VALKV-LABS/valkv-apg) in `etcd` shard-aware mode
 
 Full design: [docs/spec.md](docs/spec.md).
+
+## Documentation
+
+| Doc | Covers |
+| :--- | :--- |
+| [architecture.md](docs/architecture.md) | Every process and port, where state lives, the path of a write, a read and a failover, table lifecycle, drains |
+| [components/](docs/components/index.md) | One page per crate: node, control, ctl, compactor, portal, wal, storage, meta, core, net, obs, proto |
+| [local-development.md](docs/local-development.md) | `make up`, running pieces natively, tests, troubleshooting |
+| [deployment.md](docs/deployment.md) | Images and binaries, building, CI / tag / release workflows, versioning, running the images, upgrades |
+| [aws-deployment.md](docs/aws-deployment.md) | A cell on AWS under Valkvork: Terraform, images (built or released), manifests, operations |
+| [releases.md](docs/releases.md) | Release notes |
 
 ## Layout
 
@@ -26,7 +44,8 @@ crates/
   cheaptable-portal/        Web portals: /cheaptable (tenants) and /ops (operators), React frontend in web/
 tests/integration/          Multi-node cluster tests against etcd; node tests live in crates/cheaptable-node/tests
 tests/chaos/                Fault-injection suite
-Dockerfile                  Container image per binary (BIN=cheaptable-node|cheaptable-control|cheaptable-compactor)
+Dockerfile                  Images: one per target (node|control|compactor|portal) or per binary (BIN=...)
+scripts/                    Release versioning (next-version.sh, set-version.sh)
 deploy/local/               Local dev stack (3-node etcd + LocalStack S3; `--profile cluster`: control + 6 nodes)
 deploy/aws/                 AWS: Terraform for a Valkvork cell + Valkvork workload manifests
 ```
@@ -112,6 +131,24 @@ make init plan apply                           # infrastructure (asks before app
 make images IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # build + push to ECR
 make deploy IMAGE_TAG=dev-$(git rev-parse --short HEAD)   # valkvork apply, in order
 ```
+
+## Images and releases
+
+Multi-arch (`linux/amd64`, `linux/arm64`) images on [Docker Hub](https://hub.docker.com/u/prabhjot1985):
+
+```sh
+docker pull prabhjot1985/cheaptable-node          # partition node
+docker pull prabhjot1985/cheaptable-control       # control plane + cheaptable-ctl
+docker pull prabhjot1985/cheaptable-compactor     # remote compaction and S3 GC
+docker pull prabhjot1985/cheaptable-portal        # /cheaptable and /ops portals
+```
+
+Pull requests run CI (fmt, clippy, tests on Linux and macOS, the proxy test). Every push to `main`
+publishes the images as `edge`, and every green commit on `main` is tagged with the next version
+automatically (`#minor` / `#major` / `#skip-tag` in a commit message steer it). You choose which tag
+to release with `gh workflow run release.yml -f tag=vX.Y.Z`: images as `X.Y.Z`, `X.Y` and `latest`,
+plus a GitHub release with binaries. See [docs/deployment.md](docs/deployment.md#workflows) and the
+[release notes](docs/releases.md).
 
 ## Status
 

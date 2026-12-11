@@ -62,6 +62,7 @@ can be overridden for one run from the shell.
 | Change | How |
 |---|---|
 | A new CheapTable build | `make images deploy IMAGE_TAG=dev-<sha>`; tags are immutable, never `latest` |
+| A CheapTable release | Copy `prabhjot1985/cheaptable-*:X.Y.Z` from Docker Hub into ECR as `vX.Y.Z` ([docs/aws-deployment.md](../../docs/aws-deployment.md#2-images)), then `make deploy IMAGE_TAG=vX.Y.Z` |
 | More storage or edge nodes | `storage.count` / `edge.count` in `terraform.tfvars`, `make apply`, then `make deploy` (replicas follow the counts) |
 | A new Valkvork release or Ubuntu image | `valkvork_version` / `ami_id`, `make apply` (existing nodes are untouched), then `make roll NODE=<name>` one node at a time: drain, replace, re-register |
 | Tear down | `make deploy` nothing more, then `make destroy`. The data bucket and ECR survive unless `data_bucket_force_destroy` / `ecr_force_delete` |
