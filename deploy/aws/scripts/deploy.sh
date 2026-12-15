@@ -35,6 +35,7 @@ REPO="$(cd "$HERE/../.." && pwd)"
 
 if [[ -z "${TF:-}" ]]; then TF=tofu; command -v tofu >/dev/null || TF=terraform; fi
 TF_DIR="${TF_DIR:-$HERE}"
+VALUES_SET="${VALUES+set}"
 VALUES="${VALUES:-$HERE/workloads/values.env}"
 TEMPLATES="${TEMPLATES:-$HERE/workloads/templates}"
 TIMEOUT="${TIMEOUT:-600}"
@@ -48,34 +49,46 @@ command="${1:-}"; shift || true
 
 # ── Values ───────────────────────────────────────────────────────────────────
 
-load_values() {
-  local line name outputs
+load_env_file() {
+  local line name
   # NAME=value lines; a NAME already set in the shell wins.
   while IFS= read -r line; do
     [[ "$line" =~ ^([A-Z0-9_]+)=(.*)$ ]] || continue
     name="${BASH_REMATCH[1]}"
     [[ -n "${!name+set}" ]] && continue
     eval "export $name=${BASH_REMATCH[2]}"
-  done < "$VALUES"
+  done < "$1"
+}
 
+load_values() {
+  local name outputs
   if outputs="$("$TF" -chdir="$TF_DIR" output -json deploy 2>/dev/null)" && [[ -n "$outputs" && "$outputs" != null ]]; then
     eval "$(jq -r '{
         CELL_ID: .cell_id, REGION: .region, SSM_PREFIX: .ssm_prefix, ZONE: .zone,
         WORKLOADS_SSM: .workloads_ssm,
         CONTROLLER_ID: .controller_id, DATA_BUCKET: .data_bucket, ECR: .ecr_registry,
         ECR_PREFIX: .ecr_prefix, ARCH: .architecture, VPC_CIDR: .vpc_cidr,
+        SINGLE_NODE: (.single_node // false),
         ETCD_ENDPOINTS: .etcd_endpoints, ETCD_INITIAL_CLUSTER: .etcd_initial_cluster,
-        CONTROL_ENDPOINT: .control_endpoint, STORAGE_REPLICAS: .storage_replicas,
-        EDGE_REPLICAS: .edge_replicas
+        ETCD_REPLICAS: (.etcd_replicas // 3), ETCD_CLASS: (.etcd_class // "etcd"),
+        CONTROL_ENDPOINT: .control_endpoint, CONTROL_CLASS: (.control_class // "controller"),
+        STORAGE_REPLICAS: .storage_replicas, STORAGE_CLASS: (.storage_class // "storage"),
+        EDGE_REPLICAS: .edge_replicas, EDGE_CLASS: (.edge_class // "edge")
       } | to_entries[] | "export \(.key)=\(.value | tostring | @sh)"' <<<"$outputs")"
   elif [[ "$command" == render ]]; then
     for name in CELL_ID REGION SSM_PREFIX WORKLOADS_SSM ZONE CONTROLLER_ID DATA_BUCKET ECR ECR_PREFIX ARCH VPC_CIDR \
-                ETCD_ENDPOINTS ETCD_INITIAL_CLUSTER CONTROL_ENDPOINT STORAGE_REPLICAS EDGE_REPLICAS; do
+                ETCD_ENDPOINTS ETCD_INITIAL_CLUSTER ETCD_REPLICAS ETCD_CLASS CONTROL_ENDPOINT CONTROL_CLASS \
+                STORAGE_REPLICAS STORAGE_CLASS EDGE_REPLICAS EDGE_CLASS; do
       [[ -n "${!name+set}" ]] || export "$name=<$name: after apply>"
     done
   else
     die "$TF_DIR has no output 'deploy': apply the cell first"
   fi
+
+  if [[ "${SINGLE_NODE:-false}" == true && -z "$VALUES_SET" && -f "$HERE/workloads/single-node.env" ]]; then
+    load_env_file "$HERE/workloads/single-node.env"
+  fi
+  load_env_file "$VALUES"
 
   [[ -z "${IMAGE_TAG:-}" ]] || export CHEAPTABLE_TAG="$IMAGE_TAG"
   case "${CHEAPTABLE_TAG:-}" in

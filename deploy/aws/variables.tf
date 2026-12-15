@@ -25,16 +25,22 @@ variable "vpc_cidr" {
 
 variable "az_count" {
   type        = number
-  default     = 3
-  description = "Availability zones. HA tables need 3 (spec FR-1.1); 1 is enough to try Non-HA tables."
+  default     = null
+  description = "Availability zones. Default: 3 (HA tables need 3, spec FR-1.1), or 1 when single_node = true (Non-HA only)."
 
   validation {
-    condition     = contains([1, 3], var.az_count)
+    condition     = var.az_count == null || contains([1, 3], var.az_count)
     error_message = "az_count is 3 (HA) or 1 (Non-HA only)."
   }
 }
 
 # ── Machines ─────────────────────────────────────────────────────────────────
+
+variable "single_node" {
+  type        = bool
+  default     = false
+  description = "Dev cell on one instance (controller-0): runs Valkvork, etcd, cheaptable-control, cheaptable-node and valkv-apg together. Non-HA tables only; no per-service IAM isolation. Defaults to 1 AZ and controller = t4g.medium, and ignores etcd, storage and edge."
+}
 
 variable "architecture" {
   type        = string
@@ -61,11 +67,11 @@ variable "valkvork_version" {
 
 variable "controller" {
   type = object({
-    instance_type  = optional(string, "t4g.small")
+    instance_type  = optional(string, null)
     root_volume_gb = optional(number, 30)
   })
   default     = {}
-  description = "The Valkvork controller node, which also runs cheaptable-control (class controller). Its SQLite database is on the root volume."
+  description = "The Valkvork controller node, which also runs cheaptable-control (class controller), or all services when single_node = true. Default instance_type is t4g.small (t4g.medium when single_node = true). Its SQLite database is on the root volume."
 }
 
 variable "etcd" {

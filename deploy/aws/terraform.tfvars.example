@@ -1,4 +1,5 @@
 # Copy to terraform.tfvars (git-ignored) and adjust.
+# For a single-node dev cell, copy single-node.tfvars.example to single-node.tfvars and run `make apply-single`.
 cell_id    = "cheaptable-dev"
 aws_region = "us-west-2"
 az_count   = 3

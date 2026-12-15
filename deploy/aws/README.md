@@ -28,6 +28,27 @@ NLB. Nodes reach each other freely within the cell, and reach S3 through a gatew
 endpoint. Operators use **Session Manager**: the Valkvork admin API and UI listen on
 the controller's localhost and are reached by a port forward.
 
+### Single-node dev cell
+
+Run a throwaway dev cell on one `controller-0` instance (`t4g.medium`, 1 AZ) alongside or instead of a full cell using the `*-single` Make targets (isolated in the `single-node` OpenTofu/Terraform workspace):
+
+```bash
+cd deploy/aws
+make init
+# optional overrides (coexists with terraform.tfvars):
+# cp single-node.tfvars.example single-node.tfvars
+make plan-single
+make apply-single
+
+TAG=dev-$(git rev-parse --short HEAD)
+make images-single deploy-single IMAGE_TAG=$TAG
+make status-single
+make ui-single
+make destroy-single
+```
+
+It runs Valkvork (controller + agent), 1 `etcd` member, `cheaptable-control`, `cheaptable-node`, and `valkv-apg` behind the NLB, and `make deploy-single` automatically loads smaller resource reservations from [workloads/single-node.env](workloads/single-node.env). Non-HA tables only, no per-service IAM isolation, and `etcd` / `cheaptable-node` share the single instance's root volume unless `controller.instance_type` has instance-store NVMe.
+
 ## Use
 
 Needs: `tofu` ≥ 1.10 (or `TF=terraform`), the AWS CLI with the
@@ -38,7 +59,7 @@ checkout at `../valkvork`).
 
 ```bash
 cd deploy/aws
-cp terraform.tfvars.example terraform.tfvars      # region, sizes, access
+cp terraform.tfvars.example terraform.tfvars      # region, sizes, access (or use make *-single for 1-node dev)
 make init
 make plan
 make apply                                        # shows the plan, waits for "yes"
