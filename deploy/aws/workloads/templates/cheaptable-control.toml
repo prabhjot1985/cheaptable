@@ -13,7 +13,7 @@ cpu    = {{CONTROL_CPU}}
 memory = "{{CONTROL_MEMORY}}"
 
 [constraints]
-required_class = "controller"
+required_class = "{{CONTROL_CLASS}}"
 
 [[ports]]
 name           = "grpc"

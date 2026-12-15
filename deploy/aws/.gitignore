@@ -4,5 +4,6 @@
 *.tfstate.*
 *.tfplan
 terraform.tfvars
+single-node.tfvars
 backend.tf
 .render/

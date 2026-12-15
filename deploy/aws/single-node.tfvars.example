@@ -1,0 +1,21 @@
+# Single-node dev cell overrides (loaded automatically by `make *-single`
+# on top of terraform.tfvars). Copy to single-node.tfvars (git-ignored) and adjust.
+# Uses a separate cell_id so it can coexist with a full cell in the same region.
+cell_id     = "cheaptable-dev-single"
+aws_region  = "us-west-2"
+single_node = true
+az_count    = 1
+
+# Graviton by default; `make images-single` builds for the same architecture.
+architecture     = "arm64"
+valkvork_version = "0.2.21"
+
+controller = { instance_type = "t4g.medium", root_volume_gb = 30 }
+
+# Who may reach the NLB; SSH is off unless admin_cidrs is set.
+public_ingress_cidrs = ["0.0.0.0/0"]
+admin_cidrs          = []
+
+# Throwaway dev cells only:
+data_bucket_force_destroy = true
+ecr_force_delete          = true

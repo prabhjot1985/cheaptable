@@ -69,7 +69,7 @@ resource "aws_lb_listener" "edge" {
 
 resource "aws_lb_target_group_attachment" "edge" {
   for_each = {
-    for pair in setproduct(["80", "443"], [for k, n in local.nodes : k if n.group == "edge"]) :
+    for pair in setproduct(["80", "443"], [for k, n in local.nodes : k if n.group == "edge" || var.single_node]) :
     "${pair[1]}-${pair[0]}" => { port = pair[0], node = pair[1] }
   }
 

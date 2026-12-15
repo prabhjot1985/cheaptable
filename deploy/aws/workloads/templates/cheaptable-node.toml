@@ -14,7 +14,7 @@ cpu    = {{NODE_CPU}}
 memory = "{{NODE_MEMORY}}"
 
 [constraints]
-required_class = "storage"
+required_class = "{{STORAGE_CLASS}}"
 
 [[ports]]
 name           = "data"
