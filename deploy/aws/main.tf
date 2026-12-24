@@ -11,6 +11,7 @@
 #   storage     3+       cheaptable-node; WAL + cache on instance-store NVMe
 #                        (on the root volume for types without one)
 #   edge        2+       valkv-apg behind the NLB
+#   (or single_node = true: 1 instance controller-0 running all of the above)
 #
 # Nodes boot stock Ubuntu 24.04; user data installs Docker and a pinned,
 # checksum-verified Valkvork release, and installs a bootstrap that runs at
@@ -29,10 +30,12 @@ data "aws_ssm_parameter" "ubuntu" {
 }
 
 locals {
-  name       = var.cell_id
-  azs        = slice(data.aws_availability_zones.available.names, 0, var.az_count)
-  ami_id     = var.ami_id != "" ? var.ami_id : nonsensitive(data.aws_ssm_parameter.ubuntu[0].value)
-  ssm_prefix = "/cheaptable/${var.cell_id}/valkvork"
+  name                     = var.cell_id
+  az_count                 = coalesce(var.az_count, var.single_node ? 1 : 3)
+  controller_instance_type = coalesce(var.controller.instance_type, var.single_node ? "t4g.medium" : "t4g.small")
+  azs                      = slice(data.aws_availability_zones.available.names, 0, local.az_count)
+  ami_id                   = var.ami_id != "" ? var.ami_id : nonsensitive(data.aws_ssm_parameter.ubuntu[0].value)
+  ssm_prefix               = "/cheaptable/${var.cell_id}/valkvork"
   # Secrets the workloads read through Valkvork's ssm: references.
   workloads_ssm = "/cheaptable/${var.cell_id}/workloads"
   zone_name     = "${var.cell_id}.cheaptable.internal"
@@ -41,10 +44,20 @@ locals {
 
   # One entry per node group. host_volumes: name=/path[:uid=N:gid=N:mode=NNNN],
   # comma separated.
-  groups = {
+  groups = var.single_node ? {
     controller = {
       count         = 1
-      instance_type = var.controller.instance_type
+      instance_type = local.controller_instance_type
+      root_gb       = var.controller.root_volume_gb
+      roles         = "controller,agent"
+      # All workload host volumes on the single node: etcd, cheaptable-node, valkv-apg.
+      host_volumes = "etcd=/data/etcd:mode=0700,nvme=/nvme/cheaptable:uid=65532:gid=65532:mode=0750,apg=/data/apg:uid=10001:gid=10001:mode=0700"
+      nvme         = data.aws_ec2_instance_type.storage.instance_storage_supported
+    }
+    } : {
+    controller = {
+      count         = 1
+      instance_type = local.controller_instance_type
       root_gb       = var.controller.root_volume_gb
       roles         = "controller,agent"
       host_volumes  = ""
@@ -94,7 +107,7 @@ locals {
 }
 
 data "aws_ec2_instance_type" "storage" {
-  instance_type = var.storage.instance_type
+  instance_type = var.single_node ? local.controller_instance_type : var.storage.instance_type
 }
 
 # Fail the plan when an instance type cannot run the image's architecture.
@@ -117,7 +130,7 @@ resource "aws_instance" "node" {
   instance_type               = each.value.instance_type
   subnet_id                   = each.value.subnet_id
   private_ip                  = each.key == "controller-0" ? local.controller_ip : null
-  vpc_security_group_ids      = concat([aws_security_group.cell.id], each.value.group == "edge" ? [aws_security_group.edge.id] : [])
+  vpc_security_group_ids      = concat([aws_security_group.cell.id], each.value.group == "edge" || var.single_node ? [aws_security_group.edge.id] : [])
   iam_instance_profile        = aws_iam_instance_profile.node[each.value.group].name
   key_name                    = var.ssh_key_name != "" ? var.ssh_key_name : null
   associate_public_ip_address = true # outbound only (no NAT); the security groups admit nothing from the internet

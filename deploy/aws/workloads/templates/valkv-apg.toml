@@ -19,7 +19,7 @@ cpu    = {{APG_CPU}}
 memory = "{{APG_MEMORY}}"
 
 [constraints]
-required_class = "edge"
+required_class = "{{EDGE_CLASS}}"
 
 [[ports]]
 name           = "https"

@@ -10,7 +10,7 @@
 [service]
 id           = "etcd"
 image        = "{{ETCD_IMAGE}}"
-replicas     = 3
+replicas     = {{ETCD_REPLICAS}}
 kill_timeout = "30s"
 
 [resources]
@@ -18,7 +18,7 @@ cpu    = {{ETCD_CPU}}
 memory = "{{ETCD_MEMORY}}"
 
 [constraints]
-required_class = "etcd"
+required_class = "{{ETCD_CLASS}}"
 
 [[ports]]
 name           = "client"

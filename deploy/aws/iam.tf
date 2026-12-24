@@ -3,7 +3,9 @@
 # (or container using its role) can read the controller's key or admin token.
 
 locals {
-  ssm_read = {
+  ssm_read = var.single_node ? {
+    controller = ["${local.ssm_prefix}/", "${local.workloads_ssm}/apg/"]
+    } : {
     controller = ["${local.ssm_prefix}/"]
     etcd       = local.agent_ssm
     storage    = local.agent_ssm
@@ -85,7 +87,7 @@ data "aws_iam_policy_document" "data_bucket" {
 
 resource "aws_iam_role_policy" "data_bucket" {
   name   = "data-bucket"
-  role   = aws_iam_role.node["storage"].name
+  role   = aws_iam_role.node[var.single_node ? "controller" : "storage"].name
   policy = data.aws_iam_policy_document.data_bucket.json
 }
 

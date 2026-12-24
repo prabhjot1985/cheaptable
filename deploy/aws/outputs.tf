@@ -13,11 +13,17 @@ output "deploy" {
     architecture  = var.architecture
     vpc_cidr      = var.vpc_cidr
     # etcd members are named by their private address (ETCD_NAME=${node.advertise_ip}).
-    etcd_endpoints       = join(",", [for i in range(3) : "http://etcd-${i}.${local.zone_name}:2379"])
-    etcd_initial_cluster = join(",", [for i in range(3) : "${aws_instance.node["etcd-${i}"].private_ip}=http://${aws_instance.node["etcd-${i}"].private_ip}:2380"])
+    single_node          = var.single_node
+    etcd_endpoints       = var.single_node ? "http://controller-0.${local.zone_name}:2379" : join(",", [for i in range(3) : "http://etcd-${i}.${local.zone_name}:2379"])
+    etcd_initial_cluster = var.single_node ? "${aws_instance.node["controller-0"].private_ip}=http://${aws_instance.node["controller-0"].private_ip}:2380" : join(",", [for i in range(3) : "${aws_instance.node["etcd-${i}"].private_ip}=http://${aws_instance.node["etcd-${i}"].private_ip}:2380"])
+    etcd_replicas        = var.single_node ? 1 : 3
+    etcd_class           = var.single_node ? "controller" : "etcd"
     control_endpoint     = "http://controller-0.${local.zone_name}:7300"
-    storage_replicas     = var.storage.count
-    edge_replicas        = var.edge.count
+    control_class        = "controller"
+    storage_replicas     = var.single_node ? 1 : var.storage.count
+    storage_class        = var.single_node ? "controller" : "storage"
+    edge_replicas        = var.single_node ? 1 : var.edge.count
+    edge_class           = var.single_node ? "controller" : "edge"
   }
 }
 

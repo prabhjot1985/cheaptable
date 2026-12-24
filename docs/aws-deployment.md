@@ -59,7 +59,8 @@ make apply                                      # shows the plan, waits for "yes
 
 | Variable | |
 |---|---|
-| `cell_id`, `aws_region`, `az_count` | Name and place; one cell per environment and region |
+| `cell_id`, `aws_region`, `az_count` | Name and place; one cell per environment and region (`az_count` defaults to `3`, or `1` when `single_node = true`) |
+| `single_node` | `false`; set `true` for a 1-node dev cell on `controller-0` (defaults to `1` AZ, `t4g.medium`) |
 | `architecture` | `arm64` (Graviton, default) or `amd64`; images are built for it |
 | `valkvork_version` | The Valkvork release installed on every node |
 | `controller`, `etcd`, `storage`, `edge` | Instance types and counts. `storage` needs instance-store NVMe |
@@ -70,6 +71,10 @@ make apply                                      # shows the plan, waits for "yes
 For any shared cell use the S3 backend ([`backend.tf.example`](../deploy/aws/backend.tf.example)): Terraform state holds Valkvork's CA key and tokens.
 
 Pick a region where the VPC resolver answers: nodes need it to reach SSM and register.
+
+### Single-node dev cell
+
+For a low-cost dev cell on one EC2 instance (`controller-0`), use the `*-single` Make targets (`make plan-single`, `make apply-single`, `make images-single`, `make deploy-single`, `make status-single`, `make ui-single`, `make destroy-single`). They run in a separate `single-node` OpenTofu/Terraform workspace so a single-node dev cell can coexist with a full cell, and optionally read [`deploy/aws/single-node.tfvars.example`](../deploy/aws/single-node.tfvars.example) copied to `single-node.tfvars`. Valkvork controller + agent, a 1-member `etcd`, `cheaptable-control`, `cheaptable-node`, and `valkv-apg` all run on `controller-0`, which is attached to the NLB, and `make deploy-single` automatically reads [`deploy/aws/workloads/single-node.env`](../deploy/aws/workloads/single-node.env) so all four containers fit within `t4g.medium` resources. Only Non-HA tables are supported, and all services share one IAM role.
 
 ## 2. Images
 
